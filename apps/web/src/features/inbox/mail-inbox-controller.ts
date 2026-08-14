@@ -139,6 +139,7 @@ const EMPTY_CONVERSATION_ID = '00000000-0000-4000-8000-000000000000'
 type ComposerState = {
   values: MailComposerProps['values']
   attachments: MailAttachmentView[]
+  uploadedAttachmentIds: string[]
   removedAttachmentIds: string[]
   conversationId: string | null
   replyToMessageId?: string
@@ -421,6 +422,10 @@ export function useMailInboxController(input: {
                   sizeLabel: sizeLabel(attachment.sizeBytes),
                 },
               ],
+              uploadedAttachmentIds: [
+                ...current.uploadedAttachmentIds,
+                attachment.attachmentId,
+              ],
               error: undefined,
             }
           : current,
@@ -526,6 +531,7 @@ export function useMailInboxController(input: {
               ...current,
               draftId: draft.id,
               revision: draft.revision,
+              uploadedAttachmentIds: [],
               removedAttachmentIds: [],
             }
           : current,
@@ -693,6 +699,7 @@ export function useMailInboxController(input: {
         htmlBody: '',
       },
       attachments: [],
+      uploadedAttachmentIds: [],
       removedAttachmentIds: [],
       conversationId,
       replyToMessageId:
@@ -750,6 +757,7 @@ export function useMailInboxController(input: {
         contentType: attachment.contentType,
         sizeLabel: sizeLabel(attachment.sizeBytes),
       })),
+      uploadedAttachmentIds: [],
       removedAttachmentIds: [],
       conversationId: draft.conversationId,
       ...(draft.replyToMessageId
@@ -948,16 +956,29 @@ export function useMailInboxController(input: {
                       expectedRevision: composer.revision,
                     },
                   },
-                  { onSuccess: () => setComposer(null) },
+                  {
+                    onSuccess: () => {
+                      for (const attachmentId of composer.uploadedAttachmentIds) {
+                        deleteAttachmentMutation.mutate({
+                          data: {
+                            workspaceId: input.workspaceId,
+                            mailboxId: composer.values.from,
+                            attachmentId,
+                          },
+                        })
+                      }
+                      setComposer(null)
+                    },
+                  },
                 )
                 return
               }
-              for (const attachment of composer.attachments) {
+              for (const attachmentId of composer.uploadedAttachmentIds) {
                 deleteAttachmentMutation.mutate({
                   data: {
                     workspaceId: input.workspaceId,
                     mailboxId: composer.values.from,
-                    attachmentId: attachment.id,
+                    attachmentId,
                   },
                 })
               }
