@@ -749,7 +749,7 @@ export function useMailInboxController(input: {
         from: mailbox.id,
         subject: draft.subject,
         body: draft.textBody ?? '',
-        htmlBody: draft.htmlBody ?? '',
+        htmlBody: draft.htmlBody ?? textMailHtml(draft.textBody),
       },
       attachments: draft.attachments.map((attachment) => ({
         id: attachment.attachmentId,
