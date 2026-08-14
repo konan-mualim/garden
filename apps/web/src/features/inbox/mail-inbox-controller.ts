@@ -170,16 +170,26 @@ function sizeLabel(bytes: number): string {
   return `${(bytes / 1_048_576).toFixed(1)} MB`
 }
 
-/** Encodes text-only mail into inert HTML consumed by the sandboxed frame. */
-function textMailHtml(value: string | null): string {
-  if (!value) return ''
-  const escaped = value
+/** Escapes provider text before projecting it into either HTML surface. */
+function escapeMailText(value: string): string {
+  return value
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#039;')
-  return `<pre style="white-space:pre-wrap;font:inherit">${escaped}</pre>`
+}
+
+/** Encodes text-only mail into inert HTML consumed by the sandboxed frame. */
+function textMailHtml(value: string | null): string {
+  return value
+    ? `<pre style="white-space:pre-wrap;font:inherit">${escapeMailText(value)}</pre>`
+    : ''
+}
+
+/** Keeps plain-text drafts editable without turning them into code blocks. */
+function textDraftHtml(value: string | null): string {
+  return value ? `<p>${escapeMailText(value).replaceAll('\n', '<br>')}</p>` : ''
 }
 
 function summaryView(
@@ -749,7 +759,7 @@ export function useMailInboxController(input: {
         from: mailbox.id,
         subject: draft.subject,
         body: draft.textBody ?? '',
-        htmlBody: draft.htmlBody ?? textMailHtml(draft.textBody),
+        htmlBody: draft.htmlBody ?? textDraftHtml(draft.textBody),
       },
       attachments: draft.attachments.map((attachment) => ({
         id: attachment.attachmentId,
