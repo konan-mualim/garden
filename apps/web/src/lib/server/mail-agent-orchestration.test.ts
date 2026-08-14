@@ -19,7 +19,8 @@ import {
 } from 'vitest'
 import {
   bindMailAgentTurnContext,
-  consumeMailAgentDraftToolCall,
+  claimMailAgentDraftToolCall,
+  completeMailAgentDraftToolCall,
   createAgentMailDraft,
   getOrCreateMailAgentChatSession,
   MailAgentOrchestrationError,
@@ -27,11 +28,13 @@ import {
 } from './mail-agent-orchestration'
 
 const issueThreadMailContextToken = vi.hoisted(() => vi.fn())
-const consumeThreadMailDraftToolCall = vi.hoisted(() => vi.fn())
+const claimThreadMailDraftToolCall = vi.hoisted(() => vi.fn())
+const completeThreadMailDraftToolCall = vi.hoisted(() => vi.fn())
 const getAgentByName = vi.hoisted(() =>
   vi.fn(() =>
     Promise.resolve({
-      consumeThreadMailDraftToolCall,
+      claimThreadMailDraftToolCall,
+      completeThreadMailDraftToolCall,
       issueThreadMailContextToken,
     }),
   ),
@@ -229,7 +232,8 @@ describe('mail agent session authority', () => {
   beforeEach(async () => {
     getAgentByName.mockClear()
     issueThreadMailContextToken.mockReset()
-    consumeThreadMailDraftToolCall.mockReset()
+    claimThreadMailDraftToolCall.mockReset()
+    completeThreadMailDraftToolCall.mockReset()
     await testDb.db.delete(tables.mailDraftActivity)
     await testDb.db.delete(tables.mailDraftRecipient)
     await testDb.db.delete(tables.mailDraft)
@@ -238,11 +242,16 @@ describe('mail agent session authority', () => {
 
   it('rejects draft persistence without the owner-specific hidden session', async () => {
     const error = await Effect.runPromise(
-      createAgentMailDraft(testDb.db, inputFor(ids.userA, ids.memberA), {
-        mode: 'new',
-        to: 'customer@example.com',
-        body: 'Draft body',
-      }).pipe(Effect.flip),
+      createAgentMailDraft(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+        {
+          mode: 'new',
+          to: 'customer@example.com',
+          body: 'Draft body',
+        },
+        'tool-call-without-session',
+      ).pipe(Effect.flip),
     )
 
     expect(error).toBeInstanceOf(MailAgentOrchestrationError)
@@ -258,13 +267,18 @@ describe('mail agent session authority', () => {
     )
 
     const draft = await Effect.runPromise(
-      createAgentMailDraft(testDb.db, inputFor(ids.userA, ids.memberA), {
-        mode: 'new',
-        to: 'CUSTOMER@example.com',
-        cc: 'ops@example.com',
-        subject: 'Canonical agent draft',
-        body: 'Review this before sending.',
-      }),
+      createAgentMailDraft(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+        {
+          mode: 'new',
+          to: 'CUSTOMER@example.com',
+          cc: 'ops@example.com',
+          subject: 'Canonical agent draft',
+          body: 'Review this before sending.',
+        },
+        'canonical-tool-call',
+      ),
     )
     const stored = await testDb.db
       .select({
@@ -307,6 +321,44 @@ describe('mail agent session authority', () => {
     })
   })
 
+  it('replays one agent tool call onto one canonical draft', async () => {
+    await Effect.runPromise(
+      getOrCreateMailAgentChatSession(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+      ),
+    )
+    const proposal = {
+      mode: 'new' as const,
+      to: 'customer@example.com',
+      subject: 'Retry-safe draft',
+      body: 'Persist exactly once.',
+    }
+
+    const first = await Effect.runPromise(
+      createAgentMailDraft(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+        proposal,
+        'retry-safe-tool-call',
+      ),
+    )
+    const replay = await Effect.runPromise(
+      createAgentMailDraft(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+        proposal,
+        'retry-safe-tool-call',
+      ),
+    )
+    const rows = await testDb.db
+      .select({ id: tables.mailDraft.id })
+      .from(tables.mailDraft)
+
+    expect(replay.id).toBe(first.id)
+    expect(rows).toEqual([{ id: first.id }])
+  })
+
   it('resolves a Gmail sender from the active external sync account', async () => {
     await Effect.runPromise(
       getOrCreateMailAgentChatSession(
@@ -316,12 +368,18 @@ describe('mail agent session authority', () => {
     )
 
     const draft = await Effect.runPromise(
-      createAgentMailDraft(testDb.db, inputFor(ids.userB, ids.memberB), {
-        mode: 'new',
-        to: 'customer@example.com',
-        subject: 'Gmail agent draft',
-        body: 'Review before sending.',
-      }),
+      createAgentMailDraft(
+        testDb.db,
+        inputFor(ids.userB, ids.memberB),
+        {
+          mode: 'new',
+          from: 'kixeyems0@gmail.com',
+          to: 'customer@example.com',
+          subject: 'Gmail agent draft',
+          body: 'Review before sending.',
+        },
+        'gmail-tool-call',
+      ),
     )
     const [stored] = await testDb.db
       .select({
@@ -349,12 +407,12 @@ describe('mail agent session authority', () => {
         inputFor(ids.userA, ids.memberA),
       ),
     )
-    consumeThreadMailDraftToolCall.mockRejectedValue(
+    claimThreadMailDraftToolCall.mockRejectedValue(
       new Error('Mail draft tool call is invalid'),
     )
 
     const error = await Effect.runPromise(
-      consumeMailAgentDraftToolCall(
+      claimMailAgentDraftToolCall(
         testDb.db,
         { AgentDO: {} as never },
         inputFor(ids.userA, ids.memberA),
@@ -363,7 +421,7 @@ describe('mail agent session authority', () => {
     )
 
     expect(error).toBeInstanceOf(MailAgentOrchestrationError)
-    expect(error.operation).toBe('consumeDraftToolCall.rpc')
+    expect(error.operation).toBe('claimDraftToolCall.rpc')
   })
 
   it('uses immutable turn context after the browser selection changes', async () => {
@@ -373,17 +431,19 @@ describe('mail agent session authority', () => {
         inputFor(ids.userB, ids.memberB),
       ),
     )
-    consumeThreadMailDraftToolCall.mockResolvedValue({
+    claimThreadMailDraftToolCall.mockResolvedValue({
       workspaceId: ids.workspace,
       ownerUserId: ids.userB,
       memberId: ids.memberB,
       mailboxId: ids.mailboxB,
       conversationId: ids.conversationB,
       proposal: { mode: 'reply', body: 'Bound to the original email' },
+      lifecycle: 'claimed',
+      completedDraftId: null,
     })
 
     const immutable = await Effect.runPromise(
-      consumeMailAgentDraftToolCall(
+      claimMailAgentDraftToolCall(
         testDb.db,
         { AgentDO: {} as never },
         inputFor(ids.userB, ids.memberB),
@@ -396,9 +456,46 @@ describe('mail agent session authority', () => {
       mode: 'reply',
       body: 'Bound to the original email',
     })
-    expect(consumeThreadMailDraftToolCall).toHaveBeenCalledWith(
+    expect(claimThreadMailDraftToolCall).toHaveBeenCalledWith(
       session.runtime_key,
       'server-tool-call',
+    )
+  })
+
+  it('completes the exact runtime claim with its canonical draft id', async () => {
+    const session = await Effect.runPromise(
+      getOrCreateMailAgentChatSession(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+      ),
+    )
+    const draft = await Effect.runPromise(
+      createAgentMailDraft(
+        testDb.db,
+        inputFor(ids.userA, ids.memberA),
+        {
+          mode: 'new',
+          to: 'customer@example.com',
+          body: 'Complete this claim.',
+        },
+        'completed-tool-call',
+      ),
+    )
+
+    await Effect.runPromise(
+      completeMailAgentDraftToolCall(
+        testDb.db,
+        { AgentDO: {} as never },
+        inputFor(ids.userA, ids.memberA),
+        'completed-tool-call',
+        draft.id,
+      ),
+    )
+
+    expect(completeThreadMailDraftToolCall).toHaveBeenCalledWith(
+      session.runtime_key,
+      'completed-tool-call',
+      draft.id,
     )
   })
 

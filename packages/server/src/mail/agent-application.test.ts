@@ -130,6 +130,7 @@ const provideApplication = <A, E>(
 describe('MailAgentApplication', () => {
   it('keeps transport sender identifiers out of the model command', () => {
     expect(Object.keys(AgentCreateDraftInput.fields)).toEqual([
+      'draftId',
       'mailboxId',
       'conversationId',
       'replyToMessageId',
@@ -154,7 +155,7 @@ describe('MailAgentApplication', () => {
         const result = yield* provideApplication(
           principal,
           {
-            createDraft: (input) => {
+            createIdempotentAgentDraft: (input) => {
               seen.push(input)
               return Effect.succeed(draft)
             },
@@ -167,6 +168,7 @@ describe('MailAgentApplication', () => {
           Effect.gen(function* () {
             const application = yield* MailAgentApplication
             yield* application.createDraft({
+              draftId,
               mailboxId,
               conversationId,
               replyToMessageId: null,

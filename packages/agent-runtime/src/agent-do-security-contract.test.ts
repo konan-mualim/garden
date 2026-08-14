@@ -42,6 +42,9 @@ describe('ChatSubAgent security contract', () => {
     expect(schemaSource).not.toContain('alter table')
     expect(schemaSource).not.toContain('delete from')
     expect(chatSubAgentSource).toContain(
+      'delete from mail_draft_tool_call where expires_at <= ?',
+    )
+    expect(chatSubAgentSource).not.toContain(
       'delete from mail_draft_tool_call where expires_at <= ? or consumed_at is not null',
     )
   })
@@ -66,6 +69,9 @@ describe('ChatSubAgent security contract', () => {
     expect(onChunkSource).toContain("chunk.type !== 'tool-call'")
     expect(onChunkSource).toContain("chunk.toolName !== 'compose_mail'")
     expect(onChunkSource).toContain('insert into mail_draft_tool_call')
+    expect(chatSubAgentSource).toContain('claimMailDraftToolCall(')
+    expect(chatSubAgentSource).toContain('completeMailDraftToolCall(')
+    expect(chatSubAgentSource).toContain("_tag: 'Completed'")
     expect(chatSubAgentSource).toContain('!this.mailDraftContinuationPending')
   })
 

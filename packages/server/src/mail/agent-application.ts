@@ -50,6 +50,7 @@ export interface AgentReadConversationInput extends Schema.Schema.Type<
 > {}
 
 export const AgentCreateDraftInput = Schema.Struct({
+  draftId: DraftId,
   mailboxId: MailboxId,
   conversationId: Schema.NullOr(ConversationId),
   replyToMessageId: Schema.NullOr(MessageId),
@@ -291,7 +292,7 @@ export const makeMailAgentApplicationLayer = (
               mailboxId: input.mailboxId,
               actor,
             })
-            return yield* repository.createDraft({
+            return yield* repository.createIdempotentAgentDraft({
               ...input,
               sender,
               workspaceId: principal.workspaceId,

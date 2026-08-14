@@ -12,6 +12,7 @@ import {
 import { MailRepository } from './repository/contracts.ts'
 import {
   createDraft,
+  createIdempotentAgentDraft,
   resolveDraftSender,
   saveDraft,
 } from './repository/drafts.ts'
@@ -79,6 +80,8 @@ export const makeMailRepositoryLayer = (
       failMailSyncRun: (input) => failMailSyncRun(db, input),
       cancelMailSyncRun: (input) => cancelMailSyncRun(db, input),
       createDraft: (input) => createDraft(db, input),
+      createIdempotentAgentDraft: (input) =>
+        createIdempotentAgentDraft(db, input),
       saveDraft: (input) => saveDraft(db, input),
       transitionDraft: (input) => transitionDraft(db, input),
       prepareDraftDelivery: (input) => prepareDraftDelivery(db, input),

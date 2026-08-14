@@ -4,6 +4,7 @@ import { Effect, Layer, Schema } from 'effect'
 import {
   AgentId,
   ConversationId,
+  DraftId,
   EmailAddress,
   type EditableRecipient,
   MailboxId,
@@ -44,6 +45,7 @@ export class MailAgentOrchestrationError extends Schema.TaggedErrorClass<MailAge
 ) {}
 
 const MAIL_CHAT_UUID_NAMESPACE = '28ad243e-f655-5a4d-bf5a-2309351ec75e'
+const MAIL_AGENT_DRAFT_UUID_NAMESPACE = '1bf25ff4-a186-58a9-864a-d8fa264cb0ad'
 const AGENT_ROUTING_RETRY = { maxAttempts: 3 }
 
 export const MailAgentChatSessionInput = Schema.Struct({
@@ -74,6 +76,7 @@ export const AgentMailDraftProposal = Schema.Struct({
   to: Schema.optionalKey(Schema.String),
   cc: Schema.optionalKey(Schema.String),
   bcc: Schema.optionalKey(Schema.String),
+  from: Schema.optionalKey(Schema.String),
   subject: Schema.optionalKey(Schema.String),
   body: Schema.String,
 })
@@ -128,6 +131,35 @@ const mailChatThreadId = Effect.fn('MailAgent.chatThreadId')(function* (
   bytes[6] = (bytes[6] & 0x0f) | 0x50
   bytes[8] = (bytes[8] & 0x3f) | 0x80
   return formatUuid(bytes)
+})
+
+/**
+ * Derives one stable draft id from the hidden runtime and server-observed tool
+ * call. Retried browser requests therefore converge on one Postgres artifact
+ * without exposing caller-selected draft identity at the HTTP boundary.
+ */
+const mailAgentDraftId = Effect.fn('MailAgent.draftId')(function* (
+  runtimeKey: string,
+  toolCallId: string,
+) {
+  const namespace = uuidBytes(MAIL_AGENT_DRAFT_UUID_NAMESPACE)
+  const name = new TextEncoder().encode(`${runtimeKey}:${toolCallId}`)
+  const source = new Uint8Array(namespace.length + name.length)
+  source.set(namespace)
+  source.set(name, namespace.length)
+  const digest = yield* Effect.tryPromise({
+    try: () => crypto.subtle.digest('SHA-1', source),
+    catch: (cause) =>
+      new MailAgentOrchestrationError({
+        operation: 'draftId.digest',
+        message: 'Garden could not derive the agent draft identity.',
+        cause,
+      }),
+  })
+  const bytes = new Uint8Array(digest).slice(0, 16)
+  bytes[6] = (bytes[6] & 0x0f) | 0x50
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  return DraftId.make(formatUuid(bytes))
 })
 
 /** Resolves the effective member∩agent mailbox authority for this request. */
@@ -476,9 +508,9 @@ const issueMailRuntimeContextToken = Effect.fn('MailAgent.issueContextToken')(
   },
 )
 
-/** Loads and consumes the exact server-observed client-tool proposal. */
-const consumeMailRuntimeDraftToolCall = Effect.fn(
-  'MailAgent.consumeDraftToolCallRpc',
+/** Claims the exact server-observed client-tool proposal for retryable work. */
+const claimMailRuntimeDraftToolCall = Effect.fn(
+  'MailAgent.claimDraftToolCallRpc',
 )(function* (
   env: Pick<AppEnv, 'AgentDO'>,
   hostName: string,
@@ -491,13 +523,45 @@ const consumeMailRuntimeDraftToolCall = Effect.fn(
         routingRetry: AGENT_ROUTING_RETRY,
       })
       return disposeRpcResult(
-        await stub.consumeThreadMailDraftToolCall(threadId, toolCallId),
+        await stub.claimThreadMailDraftToolCall(threadId, toolCallId),
       ) as MailAgentDraftToolCallContext
     },
     catch: (cause) =>
       new MailAgentOrchestrationError({
-        operation: 'consumeDraftToolCall.rpc',
+        operation: 'claimDraftToolCall.rpc',
         message: 'Garden could not load the active agent draft action.',
+        cause,
+      }),
+  })
+})
+
+/** Marks a claimed compose action complete only after its draft is durable. */
+const completeMailRuntimeDraftToolCall = Effect.fn(
+  'MailAgent.completeDraftToolCallRpc',
+)(function* (
+  env: Pick<AppEnv, 'AgentDO'>,
+  hostName: string,
+  threadId: string,
+  toolCallId: string,
+  draftId: DraftId,
+) {
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const stub = await getAgentByName(env.AgentDO, hostName, {
+        routingRetry: AGENT_ROUTING_RETRY,
+      })
+      return disposeRpcResult(
+        await stub.completeThreadMailDraftToolCall(
+          threadId,
+          toolCallId,
+          draftId,
+        ),
+      )
+    },
+    catch: (cause) =>
+      new MailAgentOrchestrationError({
+        operation: 'completeDraftToolCall.rpc',
+        message: 'Garden could not complete the active agent draft action.',
         cause,
       }),
   })
@@ -520,8 +584,8 @@ export const getOrCreateMailAgentChatSession = Effect.fn(
  * Resolves immutable context from proof minted during the actual compose_mail
  * call, then revalidates current member∩agent authority before persistence.
  */
-export const consumeMailAgentDraftToolCall = Effect.fn(
-  'MailAgent.consumeDraftToolCall',
+export const claimMailAgentDraftToolCall = Effect.fn(
+  'MailAgent.claimDraftToolCall',
 )(function* (
   db: Db,
   env: Pick<AppEnv, 'AgentDO'>,
@@ -530,7 +594,7 @@ export const consumeMailAgentDraftToolCall = Effect.fn(
 ) {
   const authority = yield* resolveMailAgentAuthority(db, input)
   const thread = yield* requireMailChatThread(db, input)
-  const toolCall = yield* consumeMailRuntimeDraftToolCall(
+  const toolCall = yield* claimMailRuntimeDraftToolCall(
     env,
     authority.hostName,
     thread.runtimeKey,
@@ -542,7 +606,7 @@ export const consumeMailAgentDraftToolCall = Effect.fn(
     Effect.mapError(
       (cause) =>
         new MailAgentOrchestrationError({
-          operation: 'consumeDraftToolCall.decodeProposal',
+          operation: 'claimDraftToolCall.decodeProposal',
           message: 'Agent draft proposal was invalid.',
           cause,
         }),
@@ -554,7 +618,7 @@ export const consumeMailAgentDraftToolCall = Effect.fn(
     toolCall.memberId !== input.memberId
   ) {
     return yield* new MailAgentOrchestrationError({
-      operation: 'consumeDraftToolCall.identity',
+      operation: 'claimDraftToolCall.identity',
       message: 'Agent draft tool call does not belong to this member.',
     })
   }
@@ -573,11 +637,32 @@ export const consumeMailAgentDraftToolCall = Effect.fn(
     refreshed.selectedMailboxId !== toolCall.mailboxId
   ) {
     return yield* new MailAgentOrchestrationError({
-      operation: 'consumeDraftToolCall.mailbox',
+      operation: 'claimDraftToolCall.mailbox',
       message: 'Agent draft mailbox access changed before persistence.',
     })
   }
   return { input: immutableInput, proposal }
+})
+
+/** Completes the durable tool lifecycle after canonical draft persistence. */
+export const completeMailAgentDraftToolCall = Effect.fn(
+  'MailAgent.completeDraftToolCall',
+)(function* (
+  db: Db,
+  env: Pick<AppEnv, 'AgentDO'>,
+  input: MailAgentChatSessionInput,
+  toolCallId: string,
+  draftId: DraftId,
+) {
+  const authority = yield* resolveMailAgentAuthority(db, input)
+  const thread = yield* requireMailChatThread(db, input)
+  yield* completeMailRuntimeDraftToolCall(
+    env,
+    authority.hostName,
+    thread.runtimeKey,
+    toolCallId,
+    draftId,
+  )
 })
 
 /**
@@ -590,9 +675,11 @@ export const createAgentMailDraft = Effect.fn('MailAgent.createDraft')(
     db: Db,
     input: MailAgentChatSessionInput,
     proposal: AgentMailDraftProposal,
+    toolCallId: string,
   ) {
     const authority = yield* resolveMailAgentAuthority(db, input)
-    yield* requireMailChatThread(db, input)
+    const thread = yield* requireMailChatThread(db, input)
+    const draftId = yield* mailAgentDraftId(thread.runtimeKey, toolCallId)
 
     const principal = MailAgentPrincipal.make({
       workspaceId: input.workspaceId,
@@ -618,23 +705,52 @@ export const createAgentMailDraft = Effect.fn('MailAgent.createDraft')(
     return yield* Effect.gen(function* () {
       const application = yield* MailAgentApplication
       const mailboxes = yield* application.listMailboxes()
+      const writableMailboxes = mailboxes.filter(
+        (candidate) =>
+          authority.writableMailboxIds.includes(candidate.id) &&
+          candidate.sendCapability !== 'read_only',
+      )
+      const requestedFrom = proposal.from?.trim().toLowerCase()
+      const requestedMailbox = requestedFrom
+        ? writableMailboxes.find((candidate) =>
+            [candidate.primaryAddress, candidate.externalAddress].some(
+              (address) => address?.toLowerCase() === requestedFrom,
+            ),
+          )
+        : undefined
+      if (requestedFrom && !requestedMailbox) {
+        return yield* new MailAgentOrchestrationError({
+          operation: 'createDraft.resolveMailbox',
+          message: 'The requested sender is not a jointly writable mailbox.',
+        })
+      }
       const mailbox =
         input.conversationId === null
-          ? mailboxes.find(
-              (candidate) =>
-                authority.writableMailboxIds.includes(candidate.id) &&
-                candidate.sendCapability !== 'read_only',
-            )
+          ? (requestedMailbox ??
+            (writableMailboxes.length === 1 ? writableMailboxes[0] : undefined))
           : mailboxes.find(
               (candidate) =>
                 candidate.id === authority.selectedMailboxId &&
                 authority.writableMailboxIds.includes(candidate.id) &&
                 candidate.sendCapability !== 'read_only',
             )
+      if (
+        requestedMailbox &&
+        mailbox !== undefined &&
+        requestedMailbox.id !== mailbox.id
+      ) {
+        return yield* new MailAgentOrchestrationError({
+          operation: 'createDraft.resolveMailbox',
+          message: 'Replies must use the mailbox that owns the conversation.',
+        })
+      }
       if (mailbox === undefined) {
         return yield* new MailAgentOrchestrationError({
           operation: 'createDraft.resolveMailbox',
-          message: 'No jointly writable mailbox sender is available.',
+          message:
+            input.conversationId === null && writableMailboxes.length > 1
+              ? 'Choose which mailbox should send this new email.'
+              : 'No jointly writable mailbox sender is available.',
         })
       }
 
@@ -693,6 +809,7 @@ export const createAgentMailDraft = Effect.fn('MailAgent.createDraft')(
       }
 
       const draft: DraftSnapshot = yield* application.createDraft({
+        draftId,
         mailboxId: MailboxId.make(mailbox.id),
         conversationId: threaded ? input.conversationId : null,
         replyToMessageId:

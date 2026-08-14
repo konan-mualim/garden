@@ -105,6 +105,7 @@ const repositoryLayer = (
     failMailSyncRun: unavailable,
     cancelMailSyncRun: unavailable,
     createDraft: unavailable,
+    createIdempotentAgentDraft: unavailable,
     saveDraft: unavailable,
     transitionDraft: unavailable,
     prepareDraftDelivery: unavailable,

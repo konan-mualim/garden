@@ -478,7 +478,7 @@ export async function persistAgentMailDraft(
       const orchestration = yield* Effect.promise(
         () => import('./mail-agent-orchestration'),
       )
-      const toolCall = yield* orchestration.consumeMailAgentDraftToolCall(
+      const toolCall = yield* orchestration.claimMailAgentDraftToolCall(
         authorized.db,
         context.env,
         authorized.input,
@@ -488,6 +488,14 @@ export async function persistAgentMailDraft(
         authorized.db,
         toolCall.input,
         toolCall.proposal,
+        input.toolCallId,
+      )
+      yield* orchestration.completeMailAgentDraftToolCall(
+        authorized.db,
+        context.env,
+        toolCall.input,
+        input.toolCallId,
+        draft.id,
       )
       return {
         id: draft.id,

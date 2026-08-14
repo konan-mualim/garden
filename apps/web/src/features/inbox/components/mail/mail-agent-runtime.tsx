@@ -54,6 +54,11 @@ const composeMailParameters: JSONSchema7 = {
     },
     cc: { type: 'string', description: 'Optional comma-separated Cc.' },
     bcc: { type: 'string', description: 'Optional comma-separated Bcc.' },
+    from: {
+      type: 'string',
+      description:
+        'Sender email address when the user names one. Omit for replies or when only one writable mailbox exists.',
+    },
     subject: {
       type: 'string',
       description:

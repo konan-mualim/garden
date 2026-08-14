@@ -128,6 +128,16 @@ export interface ResolveDraftSenderInput extends Schema.Schema.Type<
   typeof ResolveDraftSenderInput
 > {}
 
+/** Server-derived draft identity used to make one agent tool call replay-safe. */
+export const CreateIdempotentAgentDraftInput = Schema.Struct({
+  ...CreateDraftInput.fields,
+  draftId: DraftId,
+  author: MailActor.cases.Agent,
+})
+export interface CreateIdempotentAgentDraftInput extends Schema.Schema.Type<
+  typeof CreateIdempotentAgentDraftInput
+> {}
+
 export const GetRawMessageContentRefInput = Schema.Struct({
   workspaceId: WorkspaceId,
   actor: MailActor,
@@ -576,6 +586,9 @@ export interface MailRepositoryService {
   ) => Effect.Effect<MailSyncRun, MailRepositoryError>
   readonly createDraft: (
     input: CreateDraftInput,
+  ) => Effect.Effect<DraftSnapshot, MailRepositoryError>
+  readonly createIdempotentAgentDraft: (
+    input: CreateIdempotentAgentDraftInput,
   ) => Effect.Effect<DraftSnapshot, MailRepositoryError>
   readonly saveDraft: (
     input: SaveDraftInput,

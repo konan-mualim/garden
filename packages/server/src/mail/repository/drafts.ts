@@ -32,6 +32,7 @@ import {
   MailRepositoryInvariantError,
   MailRepositoryNotFoundError,
   type ResolveDraftSenderInput,
+  type CreateIdempotentAgentDraftInput,
 } from './contracts.ts'
 import { loadDraftSnapshot } from './queries.ts'
 import {
@@ -271,160 +272,216 @@ const appendDraftEditActivity = Effect.fn(
   )
 })
 
+/**
+ * Creates one draft transaction, optionally using a server-derived stable id.
+ * Stable ids are reserved for agent tool calls: a replay returns the already
+ * persisted canonical draft instead of inserting a second mutable artifact.
+ */
+const createDraftRecord = Effect.fn('MailRepository.createDraftRecord')(
+  function* (
+    db: GardenDatabase,
+    input: CreateDraftInput,
+    stableDraftId: DraftId | null,
+  ) {
+    return yield* inTransaction(db, 'createDraft', (tx) =>
+      Effect.gen(function* () {
+        yield* requireMailboxAccess(tx, {
+          workspaceId: input.workspaceId,
+          mailboxId: input.mailboxId,
+          actor: input.author,
+          write: true,
+          operation: 'createDraft.authorize',
+        })
+        if (input.sender._tag === 'GardenAddress') {
+          const addressId = input.sender.addressId
+          const fromRows = yield* databaseEffect(
+            'createDraft.validateGardenSender',
+            () =>
+              tx
+                .select({ id: mailAddress.id, kind: mailAddress.kind })
+                .from(mailAddress)
+                .innerJoin(
+                  mailMailbox,
+                  eq(mailMailbox.id, mailAddress.mailboxId),
+                )
+                .where(
+                  and(
+                    eq(mailAddress.workspaceId, input.workspaceId),
+                    eq(mailAddress.mailboxId, input.mailboxId),
+                    eq(mailAddress.id, addressId),
+                    eq(mailAddress.status, 'active'),
+                    eq(mailMailbox.origin, 'garden_hosted'),
+                    eq(mailMailbox.status, 'active'),
+                  ),
+                )
+                .limit(1),
+          )
+          if (fromRows[0] === undefined || fromRows[0].kind === 'catch_all') {
+            return yield* new MailRepositoryInvariantError({
+              operation: 'createDraft.validateGardenSender',
+              message: 'Draft From address is not an active Garden sender.',
+            })
+          }
+        } else {
+          const syncAccountId = input.sender.syncAccountId
+          const accountRows = yield* databaseEffect(
+            'createDraft.validateExternalSender',
+            () =>
+              tx
+                .select({ id: mailSyncAccount.id })
+                .from(mailSyncAccount)
+                .innerJoin(
+                  mailMailbox,
+                  eq(mailMailbox.id, mailSyncAccount.mailboxId),
+                )
+                .where(
+                  and(
+                    eq(mailSyncAccount.workspaceId, input.workspaceId),
+                    eq(mailSyncAccount.mailboxId, input.mailboxId),
+                    eq(mailSyncAccount.id, syncAccountId),
+                    eq(mailSyncAccount.provider, 'gmail'),
+                    inArray(mailSyncAccount.status, [
+                      'connected',
+                      'syncing',
+                      'ready',
+                      'degraded',
+                    ]),
+                    eq(mailMailbox.origin, 'external_import'),
+                    eq(mailMailbox.status, 'active'),
+                  ),
+                )
+                .limit(1),
+          )
+          if (accountRows[0] === undefined) {
+            return yield* new MailRepositoryInvariantError({
+              operation: 'createDraft.validateExternalSender',
+              message: 'Draft sender is not an active Gmail account.',
+            })
+          }
+        }
+        if (input.conversationId !== null) {
+          const conversation = yield* requireConversationAccess(tx, {
+            workspaceId: input.workspaceId,
+            conversationId: input.conversationId,
+            actor: input.author,
+            write: true,
+            operation: 'createDraft.validateConversation',
+          })
+          if (conversation.mailboxId !== input.mailboxId) {
+            return yield* new MailRepositoryInvariantError({
+              operation: 'createDraft.validateConversation',
+              message: 'Draft conversation belongs to a different mailbox.',
+            })
+          }
+        } else if (input.replyToMessageId !== null) {
+          return yield* new MailRepositoryInvariantError({
+            operation: 'createDraft.validateReply',
+            message:
+              'A new-conversation draft cannot reply to an existing message.',
+          })
+        }
+        const author = storedActor(input.author)
+        const insert = tx.insert(mailDraft).values({
+          ...(stableDraftId === null ? {} : { id: stableDraftId }),
+          workspaceId: input.workspaceId,
+          mailboxId: input.mailboxId,
+          fromAddressId:
+            input.sender._tag === 'GardenAddress'
+              ? input.sender.addressId
+              : null,
+          fromSyncAccountId:
+            input.sender._tag === 'ExternalAccount'
+              ? input.sender.syncAccountId
+              : null,
+          conversationId: input.conversationId,
+          authorType: author.actorType,
+          authorMemberId: author.memberId,
+          authorAgentId: author.agentId,
+          replyToMessageId: input.replyToMessageId,
+          sentMessageId: null,
+          status: 'editing',
+          revision: 0,
+          subject: input.subject,
+          textBody: input.textBody,
+          htmlBody:
+            input.htmlBody === null
+              ? null
+              : sanitizeAuthoredMailHtml(input.htmlBody),
+        })
+        const inserted = yield* databaseEffect('createDraft.insert', () =>
+          stableDraftId === null
+            ? insert.returning()
+            : insert.onConflictDoNothing({ target: mailDraft.id }).returning(),
+        )
+        const existing =
+          inserted[0] === undefined && stableDraftId !== null
+            ? yield* databaseEffect('createDraft.findIdempotent', () =>
+                tx
+                  .select()
+                  .from(mailDraft)
+                  .where(
+                    and(
+                      eq(mailDraft.workspaceId, input.workspaceId),
+                      eq(mailDraft.id, stableDraftId),
+                    ),
+                  )
+                  .limit(1),
+              )
+            : []
+        const draft = inserted[0] ?? existing[0]
+        if (draft === undefined) {
+          return yield* new MailRepositoryInvariantError({
+            operation: 'createDraft.insert',
+            message: 'Draft insert returned no row.',
+          })
+        }
+        if (inserted[0] === undefined) {
+          const author = storedActor(input.author)
+          if (
+            author.actorType !== 'agent' ||
+            draft.authorType !== 'agent' ||
+            draft.authorAgentId !== author.agentId ||
+            draft.mailboxId !== input.mailboxId
+          ) {
+            return yield* new MailRepositoryInvariantError({
+              operation: 'createDraft.findIdempotent',
+              message: 'Stable agent draft identity resolved to another draft.',
+            })
+          }
+          return yield* loadDraftSnapshot(tx, draft)
+        }
+        yield* replaceDraftParts(tx, {
+          workspaceId: input.workspaceId,
+          draftId: DraftId.make(draft.id),
+          recipients: input.recipients,
+          attachments: input.attachments,
+        })
+        yield* appendDraftEditActivity(tx, {
+          workspaceId: input.workspaceId,
+          draftId: DraftId.make(draft.id),
+          actor: input.author,
+          revision: 0,
+          action: 'created',
+        })
+        return yield* loadDraftSnapshot(tx, draft)
+      }),
+    )
+  },
+)
+
 /** Creates an editable collaborative draft only inside a writable mailbox. */
 export const createDraft = Effect.fn('MailRepository.createDraft')(function* (
   db: GardenDatabase,
   input: CreateDraftInput,
 ) {
-  return yield* inTransaction(db, 'createDraft', (tx) =>
-    Effect.gen(function* () {
-      yield* requireMailboxAccess(tx, {
-        workspaceId: input.workspaceId,
-        mailboxId: input.mailboxId,
-        actor: input.author,
-        write: true,
-        operation: 'createDraft.authorize',
-      })
-      if (input.sender._tag === 'GardenAddress') {
-        const addressId = input.sender.addressId
-        const fromRows = yield* databaseEffect(
-          'createDraft.validateGardenSender',
-          () =>
-            tx
-              .select({ id: mailAddress.id, kind: mailAddress.kind })
-              .from(mailAddress)
-              .innerJoin(mailMailbox, eq(mailMailbox.id, mailAddress.mailboxId))
-              .where(
-                and(
-                  eq(mailAddress.workspaceId, input.workspaceId),
-                  eq(mailAddress.mailboxId, input.mailboxId),
-                  eq(mailAddress.id, addressId),
-                  eq(mailAddress.status, 'active'),
-                  eq(mailMailbox.origin, 'garden_hosted'),
-                  eq(mailMailbox.status, 'active'),
-                ),
-              )
-              .limit(1),
-        )
-        if (fromRows[0] === undefined || fromRows[0].kind === 'catch_all') {
-          return yield* new MailRepositoryInvariantError({
-            operation: 'createDraft.validateGardenSender',
-            message: 'Draft From address is not an active Garden sender.',
-          })
-        }
-      } else {
-        const syncAccountId = input.sender.syncAccountId
-        const accountRows = yield* databaseEffect(
-          'createDraft.validateExternalSender',
-          () =>
-            tx
-              .select({ id: mailSyncAccount.id })
-              .from(mailSyncAccount)
-              .innerJoin(
-                mailMailbox,
-                eq(mailMailbox.id, mailSyncAccount.mailboxId),
-              )
-              .where(
-                and(
-                  eq(mailSyncAccount.workspaceId, input.workspaceId),
-                  eq(mailSyncAccount.mailboxId, input.mailboxId),
-                  eq(mailSyncAccount.id, syncAccountId),
-                  eq(mailSyncAccount.provider, 'gmail'),
-                  inArray(mailSyncAccount.status, [
-                    'connected',
-                    'syncing',
-                    'ready',
-                    'degraded',
-                  ]),
-                  eq(mailMailbox.origin, 'external_import'),
-                  eq(mailMailbox.status, 'active'),
-                ),
-              )
-              .limit(1),
-        )
-        if (accountRows[0] === undefined) {
-          return yield* new MailRepositoryInvariantError({
-            operation: 'createDraft.validateExternalSender',
-            message: 'Draft sender is not an active Gmail account.',
-          })
-        }
-      }
-      if (input.conversationId !== null) {
-        const conversation = yield* requireConversationAccess(tx, {
-          workspaceId: input.workspaceId,
-          conversationId: input.conversationId,
-          actor: input.author,
-          write: true,
-          operation: 'createDraft.validateConversation',
-        })
-        if (conversation.mailboxId !== input.mailboxId) {
-          return yield* new MailRepositoryInvariantError({
-            operation: 'createDraft.validateConversation',
-            message: 'Draft conversation belongs to a different mailbox.',
-          })
-        }
-      } else if (input.replyToMessageId !== null) {
-        return yield* new MailRepositoryInvariantError({
-          operation: 'createDraft.validateReply',
-          message:
-            'A new-conversation draft cannot reply to an existing message.',
-        })
-      }
-      const author = storedActor(input.author)
-      const inserted = yield* databaseEffect('createDraft.insert', () =>
-        tx
-          .insert(mailDraft)
-          .values({
-            workspaceId: input.workspaceId,
-            mailboxId: input.mailboxId,
-            fromAddressId:
-              input.sender._tag === 'GardenAddress'
-                ? input.sender.addressId
-                : null,
-            fromSyncAccountId:
-              input.sender._tag === 'ExternalAccount'
-                ? input.sender.syncAccountId
-                : null,
-            conversationId: input.conversationId,
-            authorType: author.actorType,
-            authorMemberId: author.memberId,
-            authorAgentId: author.agentId,
-            replyToMessageId: input.replyToMessageId,
-            sentMessageId: null,
-            status: 'editing',
-            revision: 0,
-            subject: input.subject,
-            textBody: input.textBody,
-            htmlBody:
-              input.htmlBody === null
-                ? null
-                : sanitizeAuthoredMailHtml(input.htmlBody),
-          })
-          .returning(),
-      )
-      const draft = inserted[0]
-      if (draft === undefined) {
-        return yield* new MailRepositoryInvariantError({
-          operation: 'createDraft.insert',
-          message: 'Draft insert returned no row.',
-        })
-      }
-      yield* replaceDraftParts(tx, {
-        workspaceId: input.workspaceId,
-        draftId: DraftId.make(draft.id),
-        recipients: input.recipients,
-        attachments: input.attachments,
-      })
-      yield* appendDraftEditActivity(tx, {
-        workspaceId: input.workspaceId,
-        draftId: DraftId.make(draft.id),
-        actor: input.author,
-        revision: 0,
-        action: 'created',
-      })
-      return yield* loadDraftSnapshot(tx, draft)
-    }),
-  )
+  return yield* createDraftRecord(db, input, null)
+})
+
+/** Replays one agent tool call onto the same canonical Postgres draft. */
+export const createIdempotentAgentDraft = Effect.fn(
+  'MailRepository.createIdempotentAgentDraft',
+)(function* (db: GardenDatabase, input: CreateIdempotentAgentDraftInput) {
+  return yield* createDraftRecord(db, input, input.draftId)
 })
 
 /** Saves a draft only when the caller's expected revision is still current. */

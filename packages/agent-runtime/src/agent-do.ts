@@ -399,6 +399,8 @@ export type MailAgentDraftToolCallContext = {
   readonly mailboxId: string | null
   readonly conversationId: string | null
   readonly proposal: unknown
+  readonly lifecycle: 'claimed' | 'completed'
+  readonly completedDraftId: string | null
 }
 
 interface MailDeliveryWorkflowBinding {
@@ -467,6 +469,26 @@ const MAIL_DRAFT_TOOL_CALL_SCHEMA_SQL = `
   );
 `
 
+const StoredMailDraftToolCall = Schema.TaggedUnion({
+  Observed: {
+    proposal: Schema.Unknown,
+  },
+  Claimed: {
+    proposal: Schema.Unknown,
+    claimedAt: Schema.String,
+  },
+  Completed: {
+    proposal: Schema.Unknown,
+    claimedAt: Schema.String,
+    completedAt: Schema.String,
+    draftId: Schema.String,
+  },
+})
+type StoredMailDraftToolCall = typeof StoredMailDraftToolCall.Type
+const StoredMailDraftToolCallJson = Schema.fromJsonString(
+  StoredMailDraftToolCall,
+)
+
 /** Canonicalizes the exact model proposal observed in one client tool call. */
 const canonicalToolInput = (input: unknown): string => {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -479,6 +501,32 @@ const canonicalToolInput = (input: unknown): string => {
     )
     .join(',')}}`
 }
+
+/**
+ * Decodes the durable tool lifecycle without throwing on malformed facet data.
+ * Pre-lifecycle rows are treated as observed proposals so an in-flight draft
+ * from the preceding deployment remains retryable until its existing expiry.
+ */
+const decodeStoredMailDraftToolCall = (
+  value: string,
+): StoredMailDraftToolCall =>
+  Option.getOrElse(
+    Schema.decodeUnknownOption(StoredMailDraftToolCallJson)(value),
+    () => ({
+      _tag: 'Observed' as const,
+      proposal: Option.getOrElse(
+        Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(
+          value,
+        ),
+        () => null,
+      ),
+    }),
+  )
+
+/** Serializes a lifecycle record while preserving canonical proposal ordering. */
+const encodeStoredMailDraftToolCall = (
+  value: StoredMailDraftToolCall,
+): string => canonicalToolInput(value)
 
 /**
  * Creates the canonical facet-local mail-turn tables. Schema evolution is
@@ -1296,14 +1344,25 @@ export class AgentDO extends Agent<AgentRuntimeEnv> {
     return await thread.issueMailContextToken(context)
   }
 
-  /** Consumes the exact proposal observed from the active compose_mail call. */
-  async consumeThreadMailDraftToolCall(
+  /** Claims the exact proposal observed from the active compose_mail call. */
+  async claimThreadMailDraftToolCall(
     threadId: string,
     toolCallId: string,
   ): Promise<MailAgentDraftToolCallContext> {
     await this.requireThreadAccess(threadId)
     const thread = await this.subAgent(ChatSubAgent, threadId)
-    return await thread.consumeMailDraftToolCall(toolCallId)
+    return await thread.claimMailDraftToolCall(toolCallId)
+  }
+
+  /** Completes one claimed compose action only after Postgres persistence. */
+  async completeThreadMailDraftToolCall(
+    threadId: string,
+    toolCallId: string,
+    draftId: string,
+  ): Promise<void> {
+    await this.requireThreadAccess(threadId)
+    const thread = await this.subAgent(ChatSubAgent, threadId)
+    await thread.completeMailDraftToolCall(toolCallId, draftId)
   }
 
   private async checkIssueAccess(issueId: string) {
@@ -1610,7 +1669,7 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
       now.getTime() + MAIL_CONTEXT_TOKEN_TTL_MS,
     ).toISOString()
     this.ctx.storage.sql.exec(
-      `delete from mail_draft_tool_call where expires_at <= ? or consumed_at is not null`,
+      `delete from mail_draft_tool_call where expires_at <= ?`,
       nowIso,
     )
     this.ctx.storage.sql.exec(
@@ -1703,20 +1762,20 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
   }
 
   /**
-   * Consumes one model-tool proof and returns its immutable server-bound mail
-   * context. Browser calls cannot mint this proof, reuse it, or alter proposal.
+   * Claims one model-tool proof and returns its immutable server-bound mail
+   * context. A claim remains retryable until expiry; only the server can mark
+   * it completed after canonical Postgres draft persistence succeeds.
    */
-  async consumeMailDraftToolCall(
+  async claimMailDraftToolCall(
     toolCallId: string,
   ): Promise<MailAgentDraftToolCallContext> {
     const nowIso = new Date().toISOString()
     const rows = Array.from(
       this.ctx.storage.sql.exec(
         `
-          select c.proposal_json, c.consumed_at, c.expires_at,
+          select c.proposal_json, c.expires_at,
             t.workspace_id, t.owner_user_id, t.member_id,
-            t.mailbox_id, t.conversation_id, t.consumed_at as turn_consumed_at,
-            t.completed_at as turn_completed_at
+            t.mailbox_id, t.conversation_id, t.consumed_at as turn_consumed_at
           from mail_draft_tool_call c
           inner join mail_context_token t on t.token = c.mail_context_token
           where c.tool_call_id = ?
@@ -1733,39 +1792,41 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
       throw new Error('Mail draft tool call is invalid')
     }
     const rejectionReason =
-      row.consumed_at !== null
-        ? 'already_consumed'
-        : String(row.expires_at) <= nowIso
-          ? 'expired'
-          : row.turn_consumed_at === null
-            ? 'turn_not_consumed'
-            : row.turn_completed_at !== null
-              ? 'turn_completed'
-              : null
+      String(row.expires_at) <= nowIso
+        ? 'expired'
+        : row.turn_consumed_at === null
+          ? 'turn_not_consumed'
+          : null
     if (rejectionReason !== null) {
       agentRuntimeLogger.warn('mail.agent.draft_tool_call_rejected', {
         reason: rejectionReason,
       })
       throw new Error('Mail draft tool call is invalid')
     }
-    const consumed = Array.from(
-      this.ctx.storage.sql.exec(
+    const stored = decodeStoredMailDraftToolCall(String(row.proposal_json))
+    const claimed =
+      stored._tag === 'Observed'
+        ? ({
+            _tag: 'Claimed',
+            proposal: stored.proposal,
+            claimedAt: nowIso,
+          } satisfies StoredMailDraftToolCall)
+        : stored
+    if (stored._tag === 'Observed') {
+      const updated = this.ctx.storage.sql.exec(
         `
           update mail_draft_tool_call
-          set consumed_at = ?
-          where tool_call_id = ? and consumed_at is null and expires_at > ?
-          returning tool_call_id
+          set proposal_json = ?, consumed_at = coalesce(consumed_at, ?)
+          where tool_call_id = ? and expires_at > ?
         `,
+        encodeStoredMailDraftToolCall(claimed),
         nowIso,
         toolCallId,
         nowIso,
-      ),
-    )
-    if (consumed.length !== 1) {
-      agentRuntimeLogger.warn('mail.agent.draft_tool_call_rejected', {
-        reason: 'consume_race',
-      })
-      throw new Error('Mail draft tool call was already consumed')
+      )
+      if (updated.rowsWritten !== 1) {
+        throw new Error('Mail draft tool call is invalid')
+      }
     }
     return {
       workspaceId: String(row.workspace_id),
@@ -1774,7 +1835,61 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
       mailboxId: row.mailbox_id === null ? null : String(row.mailbox_id),
       conversationId:
         row.conversation_id === null ? null : String(row.conversation_id),
-      proposal: JSON.parse(String(row.proposal_json)),
+      proposal: claimed.proposal,
+      lifecycle: claimed._tag === 'Completed' ? 'completed' : 'claimed',
+      completedDraftId: claimed._tag === 'Completed' ? claimed.draftId : null,
+    }
+  }
+
+  /** Records the persisted draft identity, idempotently completing the claim. */
+  async completeMailDraftToolCall(
+    toolCallId: string,
+    draftId: string,
+  ): Promise<void> {
+    const rows = Array.from(
+      this.ctx.storage.sql.exec(
+        `
+          select proposal_json, expires_at
+          from mail_draft_tool_call
+          where tool_call_id = ?
+          limit 1
+        `,
+        toolCallId,
+      ),
+    )
+    const row = rows[0]
+    if (!row || String(row.expires_at) <= new Date().toISOString()) {
+      throw new Error('Mail draft tool call is invalid')
+    }
+    const stored = decodeStoredMailDraftToolCall(String(row.proposal_json))
+    if (stored._tag === 'Observed') {
+      throw new Error('Mail draft tool call was not claimed')
+    }
+    if (stored._tag === 'Completed') {
+      if (stored.draftId !== draftId) {
+        throw new Error('Mail draft tool call completed with another draft')
+      }
+      return
+    }
+    const nowIso = new Date().toISOString()
+    const completed = this.ctx.storage.sql.exec(
+      `
+        update mail_draft_tool_call
+        set proposal_json = ?
+        where tool_call_id = ? and expires_at > ?
+      `,
+      encodeStoredMailDraftToolCall({
+        _tag: 'Completed',
+        proposal: stored.proposal,
+        claimedAt: stored.claimedAt,
+        completedAt: nowIso,
+        draftId,
+      }),
+      toolCallId,
+      nowIso,
+    )
+    if (completed.rowsWritten !== 1) {
+      throw new Error('Mail draft tool call is invalid')
     }
   }
 
@@ -2564,7 +2679,10 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
       `,
       chunk.toolCallId,
       token,
-      canonicalToolInput(chunk.input),
+      encodeStoredMailDraftToolCall({
+        _tag: 'Observed',
+        proposal: chunk.input,
+      }),
       nowIso,
       String(turn.expires_at),
     )
