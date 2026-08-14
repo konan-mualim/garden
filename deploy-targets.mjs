@@ -13,6 +13,7 @@ export const deploymentTargets = {
     tailWorkerName: 'garden-staging-tail',
     filesId: 'files',
     filesBucket: 'garden-files-staging',
+    filesBucketDelete: true,
     databaseId: 'database',
     databaseName: 'garden-database-staging',
     databaseUrlEnv: 'DATABASE_URL',
@@ -23,6 +24,7 @@ export const deploymentTargets = {
     executorDatabaseDelete: true,
     executorBlobsId: 'executor-blobs',
     executorBlobsBucket: 'harnessy-connectors-blobs',
+    executorBlobsBucketDelete: true,
     agentDoId: 'agent-do',
     automationTriggerId: 'automation-trigger',
     workflowId: 'run-workflow',
@@ -48,11 +50,14 @@ export const deploymentTargets = {
     tailWorkerId: 'tail-preview',
     tailWorkerName: 'garden-preview-tail',
     filesId: 'files-preview',
-    filesBucket: 'garden-files-preview',
+    // Postgres stores FILES object keys, so preview must bind the same physical
+    // bucket while retaining a separate Alchemy identity with no delete rights.
+    filesBucket: 'garden-files-staging',
+    filesBucketDelete: false,
     databaseId: 'database-preview',
     databaseName: 'garden-database-preview',
     // Explicit temporary compromise: preview shares the live Postgres origin
-    // and Executor connection D1. All other Cloudflare resources stay isolated.
+    // and Executor storage authorities. Compute resources stay isolated.
     databaseUrlEnv: 'DATABASE_URL',
     executorDatabaseId: 'executor-connectors-db-preview',
     // Preview intentionally adopts the existing Executor control-plane D1 so
@@ -61,7 +66,10 @@ export const deploymentTargets = {
     executorDatabaseName: 'harnessy-connectors',
     executorDatabaseDelete: false,
     executorBlobsId: 'executor-blobs-preview',
-    executorBlobsBucket: 'harnessy-connectors-blobs-preview',
+    // Executor D1 rows reference blobs by key. Bind its canonical bucket and
+    // leave lifecycle ownership with production so preview teardown is safe.
+    executorBlobsBucket: 'harnessy-connectors-blobs',
+    executorBlobsBucketDelete: false,
     agentDoId: 'agent-do-preview',
     automationTriggerId: 'automation-trigger-preview',
     workflowId: 'run-workflow-preview',
@@ -79,7 +87,7 @@ export const deploymentTargets = {
     // reserved for local Workerd and deliberately selects direct Neon clients.
     environment: 'staging',
     bindConfiguredBetterAuthUrl: false,
-    emptyBucketsOnDestroy: true,
+    emptyBucketsOnDestroy: false,
   },
 }
 

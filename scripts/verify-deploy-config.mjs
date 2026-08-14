@@ -37,7 +37,7 @@ assert.deepEqual(Object.keys(deploymentTargets), ['production', 'preview'])
 assert.equal(deploymentTargets.production.workerName, 'garden-staging')
 assert.equal(deploymentTargets.preview.workerName, 'garden-preview')
 assert.equal(deploymentTargets.production.emptyBucketsOnDestroy, false)
-assert.equal(deploymentTargets.preview.emptyBucketsOnDestroy, true)
+assert.equal(deploymentTargets.preview.emptyBucketsOnDestroy, false)
 assert.equal(deploymentTargets.preview.databaseUrlEnv, 'DATABASE_URL')
 assert.equal(deploymentTargets.preview.environment, 'staging')
 assert.equal(deploymentTargets.preview.bindConfiguredBetterAuthUrl, false)
@@ -47,6 +47,18 @@ assert.equal(
 )
 assert.equal(deploymentTargets.production.executorDatabaseDelete, true)
 assert.equal(deploymentTargets.preview.executorDatabaseDelete, false)
+assert.equal(
+  deploymentTargets.preview.filesBucket,
+  deploymentTargets.production.filesBucket,
+)
+assert.equal(deploymentTargets.production.filesBucketDelete, true)
+assert.equal(deploymentTargets.preview.filesBucketDelete, false)
+assert.equal(
+  deploymentTargets.preview.executorBlobsBucket,
+  deploymentTargets.production.executorBlobsBucket,
+)
+assert.equal(deploymentTargets.production.executorBlobsBucketDelete, true)
+assert.equal(deploymentTargets.preview.executorBlobsBucketDelete, false)
 
 for (const source of publicWranglerSources) {
   assert.match(source, /"name": "garden-local"/)
@@ -98,12 +110,10 @@ const uniqueFields = [
   'tailWorkerId',
   'tailWorkerName',
   'filesId',
-  'filesBucket',
   'databaseId',
   'databaseName',
   'executorDatabaseId',
   'executorBlobsId',
-  'executorBlobsBucket',
   'agentDoId',
   'automationTriggerId',
   'workflowId',
@@ -152,10 +162,12 @@ for (const field of [
   'workerName',
   'tailWorkerName',
   'filesBucket',
+  'filesBucketDelete',
   'databaseName',
   'executorDatabaseName',
   'executorDatabaseDelete',
   'executorBlobsBucket',
+  'executorBlobsBucketDelete',
   'workflowName',
   'sandboxName',
   'stateWorkerName',
@@ -175,6 +187,8 @@ assert.doesNotMatch(alchemySource, /process\.env\.WORKERS_CI\s*\?/)
 assert.match(alchemySource, /image:\s*SANDBOX_IMAGE/)
 assert.match(alchemySource, /SANDBOX_TRANSPORT[^\n]+rpc/)
 assert.match(alchemySource, /empty:\s*deployTarget\.emptyBucketsOnDestroy/)
+assert.match(alchemySource, /delete:\s*deployTarget\.filesBucketDelete/)
+assert.match(alchemySource, /delete:\s*deployTarget\.executorBlobsBucketDelete/)
 assert.match(alchemySource, /deploymentTargetFromEnv\(\)/)
 assert.match(
   alchemySource,

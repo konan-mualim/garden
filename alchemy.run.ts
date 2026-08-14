@@ -52,6 +52,9 @@ const files = await R2Bucket(deployTarget.filesId, {
   ...cloudflareApiOptions,
   name: deployTarget.filesBucket,
   adopt: true,
+  // Shared preview storage is binding-compatible with canonical Postgres, but
+  // only production owns the physical bucket lifecycle.
+  delete: deployTarget.filesBucketDelete,
   empty: deployTarget.emptyBucketsOnDestroy,
 })
 
@@ -84,6 +87,9 @@ const executorBlobs = await R2Bucket(deployTarget.executorBlobsId, {
   ...cloudflareApiOptions,
   name: deployTarget.executorBlobsBucket,
   adopt: true,
+  // Executor D1 and blob keys form one authority. Preview adopts both while
+  // production remains the sole owner allowed to delete their R2 bucket.
+  delete: deployTarget.executorBlobsBucketDelete,
   empty: deployTarget.emptyBucketsOnDestroy,
 })
 

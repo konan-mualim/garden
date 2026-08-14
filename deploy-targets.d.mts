@@ -8,6 +8,7 @@ export interface DeploymentTarget {
   readonly tailWorkerName: string
   readonly filesId: string
   readonly filesBucket: string
+  readonly filesBucketDelete: boolean
   readonly databaseId: string
   readonly databaseName: string
   readonly databaseUrlEnv: string
@@ -16,6 +17,7 @@ export interface DeploymentTarget {
   readonly executorDatabaseDelete: boolean
   readonly executorBlobsId: string
   readonly executorBlobsBucket: string
+  readonly executorBlobsBucketDelete: boolean
   readonly agentDoId: string
   readonly automationTriggerId: string
   readonly workflowId: string
@@ -30,7 +32,7 @@ export interface DeploymentTarget {
   readonly sandboxName: string
   readonly aiGatewayId: string
   readonly stateWorkerName: string
-  readonly environment: 'production' | 'development'
+  readonly environment: 'production' | 'staging' | 'development'
   readonly bindConfiguredBetterAuthUrl: boolean
   readonly emptyBucketsOnDestroy: boolean
 }
