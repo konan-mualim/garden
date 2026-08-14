@@ -59,6 +59,7 @@ export const mailSyncItemStatusValues = [
   'processing',
   'imported',
   'duplicate',
+  'skipped',
   'failed',
 ] as const
 export const mailAddressKindValues = ['primary', 'alias', 'catch_all'] as const
@@ -329,9 +330,11 @@ export const mailSyncRun = pgTable(
     trigger: text('trigger').notNull(),
     status: text('status').notNull().default('queued'),
     totalMessages: integer('total_messages'),
+    checkpointHistoryId: text('checkpoint_history_id'),
     processedMessages: integer('processed_messages').notNull().default(0),
     importedMessages: integer('imported_messages').notNull().default(0),
     duplicateMessages: integer('duplicate_messages').notNull().default(0),
+    skippedMessages: integer('skipped_messages').notNull().default(0),
     failedMessages: integer('failed_messages').notNull().default(0),
     error: text('error'),
     startedAt: timestamp('started_at', { mode: 'date', withTimezone: true }),
@@ -383,7 +386,7 @@ export const mailSyncRun = pgTable(
     ),
     check(
       'mail_sync_run_settled_counts_check',
-      sql`${table.processedMessages} >= 0 and ${table.importedMessages} >= 0 and ${table.duplicateMessages} >= 0 and ${table.failedMessages} >= 0 and ${table.processedMessages} = ${table.importedMessages} + ${table.duplicateMessages} + ${table.failedMessages}`,
+      sql`${table.processedMessages} >= 0 and ${table.importedMessages} >= 0 and ${table.duplicateMessages} >= 0 and ${table.skippedMessages} >= 0 and ${table.failedMessages} >= 0 and ${table.processedMessages} = ${table.importedMessages} + ${table.duplicateMessages} + ${table.skippedMessages} + ${table.failedMessages}`,
     ),
   ],
 )
@@ -787,7 +790,7 @@ export const mailSyncItem = pgTable(
     ),
     check(
       'mail_sync_item_result_check',
-      sql`(${table.status} in ('imported', 'duplicate') and ${table.messageId} is not null and ${table.error} is null) or (${table.status} = 'failed' and ${table.error} is not null) or (${table.status} in ('pending', 'processing') and ${table.messageId} is null and ${table.error} is null)`,
+      sql`(${table.status} in ('imported', 'duplicate') and ${table.messageId} is not null and ${table.error} is null) or (${table.status} in ('skipped', 'failed') and ${table.messageId} is null and ${table.error} is not null) or (${table.status} in ('pending', 'processing') and ${table.messageId} is null and ${table.error} is null)`,
     ),
   ],
 )

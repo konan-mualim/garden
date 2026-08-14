@@ -276,6 +276,7 @@ export interface PersistMailSyncPageInput extends Schema.Schema.Type<
 export const FinalizeMailSyncEnumerationInput = Schema.Struct({
   workspaceId: WorkspaceId,
   runId: MailSyncRunId,
+  checkpointHistoryId: ProviderObjectId,
 })
 export interface FinalizeMailSyncEnumerationInput extends Schema.Schema.Type<
   typeof FinalizeMailSyncEnumerationInput
@@ -294,6 +295,7 @@ export interface ClaimPendingMailSyncBatchInput extends Schema.Schema.Type<
 export const MailSyncItemSettlement = Schema.TaggedUnion({
   Imported: { messageId: MessageId },
   Duplicate: { messageId: MessageId },
+  Skipped: { error: NonEmptyString },
   Failed: { error: NonEmptyString },
 })
 export type MailSyncItemSettlement = typeof MailSyncItemSettlement.Type
@@ -312,7 +314,6 @@ export interface SettleMailSyncItemInput extends Schema.Schema.Type<
 export const CompleteMailSyncRunInput = Schema.Struct({
   workspaceId: WorkspaceId,
   runId: MailSyncRunId,
-  historyId: Schema.NullOr(ProviderObjectId),
 })
 export interface CompleteMailSyncRunInput extends Schema.Schema.Type<
   typeof CompleteMailSyncRunInput

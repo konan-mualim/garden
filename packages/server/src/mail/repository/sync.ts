@@ -310,8 +310,10 @@ export const listPersonalMailSyncStates = Effect.fn(
  * failed run whose exact provider workset was already frozen. Before recovery
  * existed, every retry discarded as many as tens of thousands of durable Gmail
  * IDs and paginated the whole mailbox again. Recovery keeps terminal imported
- * and duplicate items, releases interrupted claims, retries item-level failures,
- * and gives the retained ledger a new Workflow instance id.
+ * duplicate, and provider-deleted items, releases interrupted claims, retries
+ * item-level failures, and gives the retained ledger a new Workflow instance
+ * id. Legacy frozen runs may have no checkpoint; they remain resumable but
+ * cannot advance Gmail history.
  */
 export const startMailSyncRun = Effect.fn('MailRepository.startMailSyncRun')(
   function* (db: GardenDatabase, input: StartMailSyncRunInput) {
@@ -397,7 +399,8 @@ export const startMailSyncRun = Effect.fn('MailRepository.startMailSyncRun')(
                   status: 'importing',
                   processedMessages:
                     recoverable.importedMessages +
-                    recoverable.duplicateMessages,
+                    recoverable.duplicateMessages +
+                    recoverable.skippedMessages,
                   failedMessages: 0,
                   error: null,
                   startedAt: now,
@@ -553,7 +556,11 @@ export const persistMailSyncPage = Effect.fn(
   )
 })
 
-/** Derives and freezes exact total from uniquely persisted provider items. */
+/**
+ * Freezes the exact provider workset and the Gmail cursor represented by it.
+ * The cursor is authoritative run state: continuations must reuse it rather
+ * than sampling a newer profile and silently skipping intervening changes.
+ */
 export const finalizeMailSyncEnumeration = Effect.fn(
   'MailRepository.finalizeMailSyncEnumeration',
 )(function* (db: GardenDatabase, input: FinalizeMailSyncEnumerationInput) {
@@ -561,6 +568,12 @@ export const finalizeMailSyncEnumeration = Effect.fn(
     Effect.gen(function* () {
       const run = yield* requireSyncRun(tx, input.workspaceId, input.runId)
       if (run.status === 'importing') {
+        if (run.checkpointHistoryId !== input.checkpointHistoryId) {
+          return yield* new MailRepositoryInvariantError({
+            operation: 'finalizeMailSyncEnumeration.checkpoint',
+            message: 'Frozen Gmail workset has a different history checkpoint.',
+          })
+        }
         return yield* decodeSyncRun(run)
       }
       if (!['queued', 'enumerating'].includes(run.status)) {
@@ -585,6 +598,7 @@ export const finalizeMailSyncEnumeration = Effect.fn(
             .set({
               status: 'importing',
               totalMessages: counted ?? 0,
+              checkpointHistoryId: input.checkpointHistoryId,
               updatedAt: new Date(),
             })
             .where(eq(mailSyncRun.id, input.runId))
@@ -709,17 +723,21 @@ export const settleMailSyncItem = Effect.fn(
           ? ('imported' as const)
           : input.settlement._tag === 'Duplicate'
             ? ('duplicate' as const)
-            : ('failed' as const)
+            : input.settlement._tag === 'Skipped'
+              ? ('skipped' as const)
+              : ('failed' as const)
       yield* databaseEffect('settleMailSyncItem.settle', () =>
         tx
           .update(mailSyncItem)
           .set({
             status,
             messageId:
-              input.settlement._tag === 'Failed'
-                ? null
-                : input.settlement.messageId,
+              input.settlement._tag === 'Imported' ||
+              input.settlement._tag === 'Duplicate'
+                ? input.settlement.messageId
+                : null,
             error:
+              input.settlement._tag === 'Skipped' ||
               input.settlement._tag === 'Failed'
                 ? input.settlement.error
                 : null,
@@ -748,6 +766,10 @@ export const settleMailSyncItem = Effect.fn(
                 status === 'duplicate'
                   ? sql`${mailSyncRun.duplicateMessages} + 1`
                   : mailSyncRun.duplicateMessages,
+              skippedMessages:
+                status === 'skipped'
+                  ? sql`${mailSyncRun.skippedMessages} + 1`
+                  : mailSyncRun.skippedMessages,
               failedMessages:
                 status === 'failed'
                   ? sql`${mailSyncRun.failedMessages} + 1`
@@ -768,7 +790,13 @@ export const settleMailSyncItem = Effect.fn(
   )
 })
 
-/** Completes only after every exact enumerated item has reached a terminal state. */
+/**
+ * Completes only when every exact item settled without an import failure.
+ * Provider-deleted items are honest skips; content failures keep the account
+ * degraded and leave its prior Gmail history cursor untouched for recovery.
+ * A pre-migration frozen run may complete without a checkpoint, but it leaves
+ * the account cursor unchanged so the next run safely re-enumerates.
+ */
 export const completeMailSyncRun = Effect.fn(
   'MailRepository.completeMailSyncRun',
 )(function* (db: GardenDatabase, input: CompleteMailSyncRunInput) {
@@ -784,6 +812,12 @@ export const completeMailSyncRun = Effect.fn(
         return yield* new MailRepositoryInvariantError({
           operation: 'completeMailSyncRun.progress',
           message: 'Sync run cannot complete before every exact item settles.',
+        })
+      }
+      if (run.failedMessages > 0) {
+        return yield* new MailRepositoryInvariantError({
+          operation: 'completeMailSyncRun.failedItems',
+          message: `${run.failedMessages} Gmail message${run.failedMessages === 1 ? '' : 's'} could not be imported. Gmail history was not advanced; retry the import to process ${run.failedMessages === 1 ? 'it' : 'them'}.`,
         })
       }
       const now = new Date()
@@ -805,7 +839,9 @@ export const completeMailSyncRun = Effect.fn(
           .update(mailSyncAccount)
           .set({
             status: 'ready',
-            historyId: input.historyId,
+            ...(run.checkpointHistoryId === null
+              ? {}
+              : { historyId: run.checkpointHistoryId }),
             lastSyncedAt: now,
             lastError: null,
             updatedAt: now,

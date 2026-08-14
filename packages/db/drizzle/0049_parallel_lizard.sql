@@ -1,0 +1,8 @@
+ALTER TABLE "mail_sync_item" DROP CONSTRAINT "mail_sync_item_status_check";--> statement-breakpoint
+ALTER TABLE "mail_sync_item" DROP CONSTRAINT "mail_sync_item_result_check";--> statement-breakpoint
+ALTER TABLE "mail_sync_run" DROP CONSTRAINT "mail_sync_run_settled_counts_check";--> statement-breakpoint
+ALTER TABLE "mail_sync_run" ADD COLUMN "checkpoint_history_id" text;--> statement-breakpoint
+ALTER TABLE "mail_sync_run" ADD COLUMN "skipped_messages" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "mail_sync_item" ADD CONSTRAINT "mail_sync_item_status_check" CHECK ("mail_sync_item"."status" in ('pending', 'processing', 'imported', 'duplicate', 'skipped', 'failed'));--> statement-breakpoint
+ALTER TABLE "mail_sync_item" ADD CONSTRAINT "mail_sync_item_result_check" CHECK (("mail_sync_item"."status" in ('imported', 'duplicate') and "mail_sync_item"."message_id" is not null and "mail_sync_item"."error" is null) or ("mail_sync_item"."status" in ('skipped', 'failed') and "mail_sync_item"."message_id" is null and "mail_sync_item"."error" is not null) or ("mail_sync_item"."status" in ('pending', 'processing') and "mail_sync_item"."message_id" is null and "mail_sync_item"."error" is null));--> statement-breakpoint
+ALTER TABLE "mail_sync_run" ADD CONSTRAINT "mail_sync_run_settled_counts_check" CHECK ("mail_sync_run"."processed_messages" >= 0 and "mail_sync_run"."imported_messages" >= 0 and "mail_sync_run"."duplicate_messages" >= 0 and "mail_sync_run"."skipped_messages" >= 0 and "mail_sync_run"."failed_messages" >= 0 and "mail_sync_run"."processed_messages" = "mail_sync_run"."imported_messages" + "mail_sync_run"."duplicate_messages" + "mail_sync_run"."skipped_messages" + "mail_sync_run"."failed_messages");

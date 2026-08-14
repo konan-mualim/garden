@@ -220,6 +220,7 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
           FinalizeMailSyncEnumerationInput.make({
             workspaceId,
             runId: run.id,
+            checkpointHistoryId: ProviderObjectId.make('gmail-history-10'),
           }),
         )
         const batch = yield* repository.claimPendingMailSyncBatch(
@@ -293,7 +294,6 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
           CompleteMailSyncRunInput.make({
             workspaceId,
             runId: run.id,
-            historyId: ProviderObjectId.make('gmail-history-10'),
           }),
         )
         expect(completed.status).toBe('completed')
@@ -426,6 +426,9 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
           FinalizeMailSyncEnumerationInput.make({
             workspaceId,
             runId: original.id,
+            checkpointHistoryId: ProviderObjectId.make(
+              'recovery-history-checkpoint',
+            ),
           }),
         )
         const claimed = yield* repository.claimPendingMailSyncBatch(
@@ -481,6 +484,7 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
           processedMessages: 1,
           importedMessages: 1,
           failedMessages: 0,
+          checkpointHistoryId: 'recovery-history-checkpoint',
           error: null,
         })
         const recoveredStates = yield* repository.listPersonalMailSyncStates(
@@ -548,6 +552,9 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
         FinalizeMailSyncEnumerationInput.make({
           workspaceId,
           runId: original.id,
+          checkpointHistoryId: ProviderObjectId.make(
+            'paused-history-checkpoint',
+          ),
         }),
       )
       yield* repository.claimPendingMailSyncBatch(
@@ -594,6 +601,255 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
         'paused-message',
       ])
     }).pipe(Effect.provide(makeMailRepositoryLayer(testDb.db))),
+  )
+
+  it.effect(
+    'keeps failed content retryable while provider-deleted items settle as skips',
+    () =>
+      Effect.gen(function* () {
+        const repository = yield* MailRepository
+        const account = yield* repository.resolveMailSyncAccount(
+          ResolveMailSyncAccountInput.make({
+            workspaceId,
+            userId,
+            memberId,
+            provider: 'gmail',
+            providerEmail: EmailAddress.make('partial@gmail.com'),
+            mailboxName: 'Partial Gmail',
+            executorIntegration: 'google_gmail',
+            executorConnectionName: 'partial',
+          }),
+        )
+        const run = yield* repository.startMailSyncRun(
+          StartMailSyncRunInput.make({
+            workspaceId,
+            syncAccountId: account.id,
+            workflowInstanceId: 'gmail-partial-original',
+            trigger: 'initial',
+          }),
+        )
+        yield* repository.persistMailSyncPage(
+          PersistMailSyncPageInput.make({
+            workspaceId,
+            runId: run.id,
+            items: [
+              {
+                providerMessageId: ProviderObjectId.make('deleted-message'),
+                providerThreadId: ProviderObjectId.make('partial-thread'),
+              },
+              {
+                providerMessageId: ProviderObjectId.make('malformed-message'),
+                providerThreadId: ProviderObjectId.make('partial-thread'),
+              },
+            ],
+          }),
+        )
+        yield* repository.finalizeMailSyncEnumeration(
+          FinalizeMailSyncEnumerationInput.make({
+            workspaceId,
+            runId: run.id,
+            checkpointHistoryId: ProviderObjectId.make(
+              'partial-history-checkpoint',
+            ),
+          }),
+        )
+        yield* repository.claimPendingMailSyncBatch(
+          ClaimPendingMailSyncBatchInput.make({
+            workspaceId,
+            runId: run.id,
+            claimKey: 'partial-batch',
+            limit: 2,
+          }),
+        )
+        yield* repository.settleMailSyncItem(
+          SettleMailSyncItemInput.make({
+            workspaceId,
+            runId: run.id,
+            providerMessageId: ProviderObjectId.make('deleted-message'),
+            claimKey: 'partial-batch',
+            settlement: {
+              _tag: 'Skipped',
+              error: 'Gmail message was removed after import enumeration.',
+            },
+          }),
+        )
+        const partial = yield* repository.settleMailSyncItem(
+          SettleMailSyncItemInput.make({
+            workspaceId,
+            runId: run.id,
+            providerMessageId: ProviderObjectId.make('malformed-message'),
+            claimKey: 'partial-batch',
+            settlement: {
+              _tag: 'Failed',
+              error: 'Gmail message content could not be parsed.',
+            },
+          }),
+        )
+        expect(partial).toMatchObject({
+          status: 'importing',
+          checkpointHistoryId: 'partial-history-checkpoint',
+          totalMessages: 2,
+          processedMessages: 2,
+          skippedMessages: 1,
+          failedMessages: 1,
+        })
+
+        const completionFailure = yield* Effect.flip(
+          repository.completeMailSyncRun(
+            CompleteMailSyncRunInput.make({
+              workspaceId,
+              runId: run.id,
+            }),
+          ),
+        )
+        expect(completionFailure).toMatchObject({
+          _tag: 'MailRepositoryInvariantError',
+          operation: 'completeMailSyncRun.failedItems',
+        })
+        expect(completionFailure.message).toContain(
+          'Gmail history was not advanced',
+        )
+        yield* repository.failMailSyncRun(
+          FailMailSyncRunInput.make({
+            workspaceId,
+            runId: run.id,
+            error: completionFailure.message,
+          }),
+        )
+
+        const failedState = (yield* repository.listPersonalMailSyncStates(
+          ListPersonalMailSyncStatesInput.make({
+            workspaceId,
+            userId,
+            provider: 'gmail',
+          }),
+        )).find((state) => state.account?.id === account.id)
+        expect(failedState?.account).toMatchObject({
+          status: 'degraded',
+          historyId: null,
+        })
+
+        const resumed = yield* repository.startMailSyncRun(
+          StartMailSyncRunInput.make({
+            workspaceId,
+            syncAccountId: account.id,
+            workflowInstanceId: 'gmail-partial-recovery',
+            trigger: 'manual',
+          }),
+        )
+        expect(resumed).toMatchObject({
+          id: run.id,
+          status: 'importing',
+          checkpointHistoryId: 'partial-history-checkpoint',
+          processedMessages: 1,
+          skippedMessages: 1,
+          failedMessages: 0,
+        })
+        const retryBatch = yield* repository.claimPendingMailSyncBatch(
+          ClaimPendingMailSyncBatchInput.make({
+            workspaceId,
+            runId: run.id,
+            claimKey: 'partial-retry-batch',
+            limit: 2,
+          }),
+        )
+        expect(retryBatch.map((item) => item.providerMessageId)).toEqual([
+          'malformed-message',
+        ])
+        const imported = yield* repository.ingestImported(
+          importedEnvelope(account.id, 'malformed-message', 'partial-thread'),
+        )
+        yield* repository.settleMailSyncItem(
+          SettleMailSyncItemInput.make({
+            workspaceId,
+            runId: run.id,
+            providerMessageId: ProviderObjectId.make('malformed-message'),
+            claimKey: 'partial-retry-batch',
+            settlement: {
+              _tag: 'Imported',
+              messageId: imported.messageId,
+            },
+          }),
+        )
+        const completed = yield* repository.completeMailSyncRun(
+          CompleteMailSyncRunInput.make({ workspaceId, runId: run.id }),
+        )
+        expect(completed).toMatchObject({
+          status: 'completed',
+          processedMessages: 2,
+          importedMessages: 1,
+          skippedMessages: 1,
+          failedMessages: 0,
+        })
+        const readyState = (yield* repository.listPersonalMailSyncStates(
+          ListPersonalMailSyncStatesInput.make({
+            workspaceId,
+            userId,
+            provider: 'gmail',
+          }),
+        )).find((state) => state.account?.id === account.id)
+        expect(readyState?.account).toMatchObject({
+          status: 'ready',
+          historyId: 'partial-history-checkpoint',
+        })
+      }).pipe(Effect.provide(makeMailRepositoryLayer(testDb.db))),
+  )
+
+  it.effect(
+    'finishes a legacy frozen workset without advancing Gmail history',
+    () =>
+      Effect.gen(function* () {
+        const repository = yield* MailRepository
+        const account = yield* repository.resolveMailSyncAccount(
+          ResolveMailSyncAccountInput.make({
+            workspaceId,
+            userId,
+            memberId,
+            provider: 'gmail',
+            providerEmail: EmailAddress.make('legacy-frozen@gmail.com'),
+            mailboxName: 'Legacy Gmail',
+            executorIntegration: 'google_gmail',
+            executorConnectionName: 'legacy-frozen',
+          }),
+        )
+        const run = yield* repository.startMailSyncRun(
+          StartMailSyncRunInput.make({
+            workspaceId,
+            syncAccountId: account.id,
+            workflowInstanceId: 'gmail-legacy-frozen',
+            trigger: 'initial',
+          }),
+        )
+        yield* Effect.tryPromise(() =>
+          testDb.db
+            .update(tables.mailSyncRun)
+            .set({
+              status: 'importing',
+              totalMessages: 0,
+              checkpointHistoryId: null,
+            })
+            .where(eq(tables.mailSyncRun.id, run.id)),
+        )
+
+        const completed = yield* repository.completeMailSyncRun(
+          CompleteMailSyncRunInput.make({ workspaceId, runId: run.id }),
+        )
+        expect(completed).toMatchObject({
+          status: 'completed',
+          checkpointHistoryId: null,
+        })
+        const state = (yield* repository.listPersonalMailSyncStates(
+          ListPersonalMailSyncStatesInput.make({
+            workspaceId,
+            userId,
+            provider: 'gmail',
+          }),
+        )).find((candidate) => candidate.account?.id === account.id)
+        expect(state?.account).toMatchObject({
+          status: 'ready',
+          historyId: null,
+        })
+      }).pipe(Effect.provide(makeMailRepositoryLayer(testDb.db))),
   )
 
   it.effect(

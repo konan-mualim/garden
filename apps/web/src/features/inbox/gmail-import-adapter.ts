@@ -51,6 +51,7 @@ const importState = (input: {
     totalMessages: number | null
     importedMessages: number
     duplicateMessages: number
+    skippedMessages: number
     error: string | null
     completedAt: string | null
   } | null
@@ -82,7 +83,7 @@ const importState = (input: {
     return {
       status: 'complete',
       imported: run.importedMessages,
-      skipped: run.duplicateMessages,
+      skipped: run.duplicateMessages + run.skippedMessages,
       finishedAtLabel: finishedAtLabel(run.completedAt),
     }
   }

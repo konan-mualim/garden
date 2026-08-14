@@ -37,6 +37,11 @@ import {
   retryMailImportPersistenceAtWorkflowBoundary,
   type MailImportStepOutcome,
 } from './mail-import-workflow-boundary'
+import {
+  GMAIL_MESSAGE_REMOVED_AFTER_ENUMERATION,
+  isEnumeratedGmailMessageMissing,
+  planMailImportCursor,
+} from './mail-import-workflow-state'
 
 const GMAIL_ENUMERATION_PAGE_SIZE = 500
 const GMAIL_IMPORT_BATCH_SIZE = 10
@@ -74,7 +79,6 @@ type GmailPersistenceServices = {
 
 type HistoryEnumerationPage = {
   readonly nextPageToken: string | null
-  readonly historyId: string
   readonly expired: boolean
 }
 
@@ -256,9 +260,23 @@ const runGmailImportItemStep = (
         ),
     ).pipe(
       retryTransientGmailAtWorkflowBoundary,
-      Effect.flatMap((message) =>
+      Effect.map((message) => ({ _tag: 'Found' as const, message })),
+      Effect.catchIf(isEnumeratedGmailMessageMissing, () =>
+        Effect.succeed({ _tag: 'Missing' as const }),
+      ),
+      Effect.flatMap((read) =>
         runGmailImportPersistence(env, (services) =>
-          settleImportedItem(services, params, account, item, message),
+          read._tag === 'Found'
+            ? settleImportedItem(services, params, account, item, read.message)
+            : services.repository.settleMailSyncItem({
+                workspaceId: params.workspaceId,
+                runId: params.runId,
+                providerMessageId: item.providerMessageId,
+                claimKey: item.claimKey ?? `batch-unclaimed-${item.ordinal}`,
+                settlement: MailSyncItemSettlement.cases.Skipped.make({
+                  error: GMAIL_MESSAGE_REMOVED_AFTER_ENUMERATION,
+                }),
+              }),
         ),
       ),
       mailImportCheckpointOutcome,
@@ -449,25 +467,31 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
     }
     const { account, run } = accountOutcome.value
 
-    const profileOutcome = await step.do('gmail-profile', () =>
-      runGmailReadStep(
-        this.env,
-        params,
-        account.executorConnectionName,
-        (gmail) => gmail.getProfile(),
-      ),
-    )
-    if (profileOutcome._tag === 'Failure') {
-      return await failImportRun(
-        step,
-        this.env,
-        params,
-        'gmail-profile',
-        profileOutcome.message,
+    const cursorPlan = planMailImportCursor(run)
+    let completionHistoryId: string | null
+    if (cursorPlan._tag === 'Resume') {
+      completionHistoryId = cursorPlan.checkpointHistoryId
+    } else {
+      const profileOutcome = await step.do('gmail-profile', () =>
+        runGmailReadStep(
+          this.env,
+          params,
+          account.executorConnectionName,
+          (gmail) => gmail.getProfile(),
+        ),
       )
+      if (profileOutcome._tag === 'Failure') {
+        return await failImportRun(
+          step,
+          this.env,
+          params,
+          'gmail-profile',
+          profileOutcome.message,
+        )
+      }
+      completionHistoryId = profileOutcome.value.historyId
     }
 
-    let completionHistoryId = profileOutcome.value.historyId
     if (run.status !== 'importing' && account.historyId !== null) {
       const startHistoryId = account.historyId
       let pageToken: string | undefined
@@ -497,7 +521,6 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
                     } => ({
                       items: historyWorkItems(page.history ?? []),
                       nextPageToken: page.nextPageToken ?? null,
-                      historyId: page.historyId,
                       expired: false,
                     }),
                   ),
@@ -514,7 +537,6 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
                       >({
                         items: [],
                         nextPageToken: null,
-                        historyId: profileOutcome.value.historyId,
                         expired: true,
                       }),
                   ),
@@ -553,17 +575,26 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
           }
         }
         historyExpired = pageOutcome.value.expired
-        completionHistoryId = pageOutcome.value.historyId
         pageToken = pageOutcome.value.nextPageToken ?? undefined
         pageIndex += 1
       } while (pageToken !== undefined)
 
       if (!historyExpired) {
+        if (completionHistoryId === null) {
+          return await failImportRun(
+            step,
+            this.env,
+            params,
+            'missing-history-checkpoint',
+            'Gmail did not provide a history checkpoint for this workset.',
+          )
+        }
         const finalizeOutcome = await step.do('freeze-exact-total', () =>
           runMailImportDatabaseStep(this.env, (repository) =>
             repository.finalizeMailSyncEnumeration({
               workspaceId: params.workspaceId,
               runId: params.runId,
+              checkpointHistoryId: ProviderObjectId.make(completionHistoryId),
             }),
           ),
         )
@@ -580,7 +611,7 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
       if (!historyExpired) {
         // Incremental history has been frozen; do not enumerate the mailbox.
       } else {
-        completionHistoryId = profileOutcome.value.historyId
+        // The rescan represents the profile cursor captured before enumeration.
       }
       if (!historyExpired) {
         // Continue directly to the shared durable batch processor below.
@@ -647,11 +678,21 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
           pageToken = pageOutcome.value.nextPageToken ?? undefined
           pageIndex += 1
         } while (pageToken !== undefined)
+        if (completionHistoryId === null) {
+          return await failImportRun(
+            step,
+            this.env,
+            params,
+            'missing-rescan-history-checkpoint',
+            'Gmail did not provide a history checkpoint for this workset.',
+          )
+        }
         const finalizeOutcome = await step.do('freeze-rescan-total', () =>
           runMailImportDatabaseStep(this.env, (repository) =>
             repository.finalizeMailSyncEnumeration({
               workspaceId: params.workspaceId,
               runId: params.runId,
+              checkpointHistoryId: ProviderObjectId.make(completionHistoryId),
             }),
           ),
         )
@@ -727,11 +768,21 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
         pageIndex += 1
       } while (pageToken !== undefined)
 
+      if (completionHistoryId === null) {
+        return await failImportRun(
+          step,
+          this.env,
+          params,
+          'missing-history-checkpoint',
+          'Gmail did not provide a history checkpoint for this workset.',
+        )
+      }
       const finalizeOutcome = await step.do('freeze-exact-total', () =>
         runMailImportDatabaseStep(this.env, (repository) =>
           repository.finalizeMailSyncEnumeration({
             workspaceId: params.workspaceId,
             runId: params.runId,
+            checkpointHistoryId: ProviderObjectId.make(completionHistoryId),
           }),
         ),
       )
@@ -779,6 +830,7 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
         if (
           item.status === 'imported' ||
           item.status === 'duplicate' ||
+          item.status === 'skipped' ||
           item.status === 'failed'
         ) {
           continue
@@ -820,7 +872,6 @@ export class GmailImportWorkflow extends WorkflowEntrypoint<
         repository.completeMailSyncRun({
           workspaceId: params.workspaceId,
           runId: params.runId,
-          historyId: ProviderObjectId.make(completionHistoryId),
         }),
       ),
     )

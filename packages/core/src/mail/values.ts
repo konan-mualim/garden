@@ -157,6 +157,7 @@ export const MailSyncItemStatus = Schema.Literals([
   'processing',
   'imported',
   'duplicate',
+  'skipped',
   'failed',
 ])
 export type MailSyncItemStatus = typeof MailSyncItemStatus.Type
