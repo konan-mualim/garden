@@ -29,7 +29,9 @@ import {
 import {
   deleteUnreferencedDraftAttachment,
   DraftAttachmentUploadInput,
+  beginGmailStateMutation,
   authorizeDraftAttachmentUpload,
+  GmailStateLabel,
   MailRepository,
   MailDraftApplication,
   mailDraftApplicationLayer,
@@ -61,10 +63,9 @@ import type {
   MailAgentTurnContextBinding,
 } from './mail-agent-orchestration'
 import {
-  gmailPersonalConnectionRef,
-  withExecutorGmailClient,
-} from './executor-engine/gmail-mail-import-plugin'
-import { executorProgram } from './executor-runtime'
+  reconcileGmailStateMutation,
+  reconcilePendingGmailStateMutations,
+} from './gmail-state-reconciliation'
 
 const mailAgentLogger = createGardenLogger({
   service: 'garden-staging',
@@ -137,9 +138,9 @@ export type MailConversationStateAction =
   | 'unpin'
 
 /**
- * Mirrors state changes for imported Gmail threads before updating Garden's
- * local projection. Hosted mailboxes have no sync account and pass through.
- * Gmail label mutation is idempotent, so retrying a failed request is safe.
+ * Records imported Gmail state changes before applying the provider side
+ * effect. Completion projects the member state and closes the intent in one
+ * transaction, leaving replayable work when either boundary fails.
  */
 const writeGmailConversationState = Effect.fn(
   'GardenMail.writeGmailConversationState',
@@ -147,8 +148,11 @@ const writeGmailConversationState = Effect.fn(
   db: GardenDatabase
   workspaceId: typeof WorkspaceId.Type
   userId: string
+  memberId: string
   conversationId: typeof ConversationId.Type
   action: MailConversationStateAction
+  idempotencyKey: string
+  readThroughMessageId: typeof MessageId.Type | null
 }) {
   const rows = yield* Effect.tryPromise({
     try: () =>
@@ -157,7 +161,6 @@ const writeGmailConversationState = Effect.fn(
           syncAccountId: mailSyncAccount.id,
           ownerUserId: mailSyncAccount.userId,
           provider: mailSyncAccount.provider,
-          executorConnectionName: mailSyncAccount.executorConnectionName,
           threadKey: mailConversation.threadKey,
         })
         .from(mailConversation)
@@ -183,7 +186,7 @@ const writeGmailConversationState = Effect.fn(
       }),
   })
   const account = rows[0]
-  if (account === undefined) return
+  if (account === undefined) return null
   if (account.provider !== 'gmail' || account.ownerUserId !== input.userId) {
     return yield* new MailRequestForbiddenError({
       workspaceId: input.workspaceId,
@@ -200,14 +203,41 @@ const writeGmailConversationState = Effect.fn(
   }
   const threadId = account.threadKey.slice(prefix.length)
   const labels = gmailLabelMutation(input.action)
-  yield* executorProgram(
-    { tenant: input.workspaceId, subject: input.userId },
-    (executor) =>
-      withExecutorGmailClient(
-        executor.gmailMailImport,
-        gmailPersonalConnectionRef(account.executorConnectionName),
-        (gmail) => gmail.modifyThread({ threadId, ...labels }),
-      ),
+  const addLabelIds = yield* Schema.decodeUnknownEffect(
+    Schema.Array(GmailStateLabel),
+  )(labels.addLabelIds)
+  const removeLabelIds = yield* Schema.decodeUnknownEffect(
+    Schema.Array(GmailStateLabel),
+  )(labels.removeLabelIds)
+  const mutation = yield* beginGmailStateMutation(input.db, {
+    workspaceId: input.workspaceId,
+    syncAccountId: yield* Schema.decodeUnknownEffect(MailSyncAccountId)(
+      account.syncAccountId,
+    ),
+    conversationId: input.conversationId,
+    memberId: yield* Schema.decodeUnknownEffect(
+      MailActor.cases.Member.fields.memberId,
+    )(input.memberId),
+    agentId: null,
+    idempotencyKey: input.idempotencyKey,
+    providerThreadId: threadId,
+    addLabelIds,
+    removeLabelIds,
+    readThroughMessageId: input.readThroughMessageId,
+  })
+  return yield* reconcileGmailStateMutation({
+    db: input.db,
+    userId: input.userId,
+    mutation,
+  }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new MailRequestBoundaryError({
+          operation: 'gmail.state.reconcile',
+          message: cause.message,
+          cause,
+        }),
+    ),
   )
 })
 
@@ -263,36 +293,56 @@ export async function getMailInboxSnapshot(
   },
 ): Promise<MailInboxSnapshot> {
   return await Effect.runPromise(
-    withMemberRepository(context, input.workspaceId, ({ workspaceId, actor }) =>
-      Effect.gen(function* () {
-        const repository = yield* MailRepository
-        const mailboxes =
-          input.cursor === null
-            ? yield* repository.listMailboxes({ workspaceId, actor })
-            : []
-        const cursor =
-          input.cursor === null
-            ? null
-            : {
-                activityAt: yield* Schema.decodeUnknownEffect(UtcTimestamp)(
-                  input.cursor.activityAt,
+    withMemberRepository(
+      context,
+      input.workspaceId,
+      ({ workspaceId, actor, userId, db }) =>
+        Effect.gen(function* () {
+          const repository = yield* MailRepository
+          if (actor._tag === 'Member' && input.cursor === null) {
+            yield* reconcilePendingGmailStateMutations({
+              db,
+              workspaceId,
+              memberId: actor.memberId,
+              userId,
+            }).pipe(
+              Effect.catch((cause) =>
+                Effect.sync(() =>
+                  mailAgentLogger.warn('mail.gmail.reconciliation_deferred', {
+                    workspaceId,
+                    operation: cause.operation,
+                  }),
                 ),
-                conversationId: yield* Schema.decodeUnknownEffect(
-                  ConversationId,
-                )(input.cursor.conversationId),
-              }
-        const page = yield* repository.listConversationPage({
-          workspaceId,
-          actor,
-          mailboxId: null,
-          cursor,
-          query: input.query,
-          unreadOnly: input.unreadOnly,
-          folder: input.folder,
-          limit: yield* Schema.decodeUnknownEffect(PositiveInt)(input.limit),
-        })
-        return { mailboxes, page }
-      }),
+              ),
+            )
+          }
+          const mailboxes =
+            input.cursor === null
+              ? yield* repository.listMailboxes({ workspaceId, actor })
+              : []
+          const cursor =
+            input.cursor === null
+              ? null
+              : {
+                  activityAt: yield* Schema.decodeUnknownEffect(UtcTimestamp)(
+                    input.cursor.activityAt,
+                  ),
+                  conversationId: yield* Schema.decodeUnknownEffect(
+                    ConversationId,
+                  )(input.cursor.conversationId),
+                }
+          const page = yield* repository.listConversationPage({
+            workspaceId,
+            actor,
+            mailboxId: null,
+            cursor,
+            query: input.query,
+            unreadOnly: input.unreadOnly,
+            folder: input.folder,
+            limit: yield* Schema.decodeUnknownEffect(PositiveInt)(input.limit),
+          })
+          return { mailboxes, page }
+        }),
     ),
   )
 }
@@ -548,9 +598,31 @@ export async function mutateMailConversationState(
       ({ workspaceId, actor, userId, db }) =>
         Effect.gen(function* () {
           const repository = yield* MailRepository
+          if (actor._tag !== 'Member') {
+            return yield* new MailRequestForbiddenError({
+              workspaceId,
+              message: 'Only workspace members can change inbox state.',
+            })
+          }
           const conversationId = yield* Schema.decodeUnknownEffect(
             ConversationId,
           )(input.conversationId)
+          yield* reconcilePendingGmailStateMutations({
+            db,
+            workspaceId,
+            memberId: actor.memberId,
+            conversationId,
+            userId,
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new MailRequestBoundaryError({
+                  operation: 'gmail.state.replayPending',
+                  message: cause.message,
+                  cause,
+                }),
+            ),
+          )
           const detail = yield* repository.getConversation({
             workspaceId,
             actor,
@@ -591,14 +663,17 @@ export async function mutateMailConversationState(
                   ? false
                   : (current?.pinned ?? false),
           })
-          yield* writeGmailConversationState({
+          const gmailState = yield* writeGmailConversationState({
             db,
             workspaceId,
             userId,
+            memberId: actor.memberId,
             conversationId,
             action: input.action,
+            idempotencyKey: `member:${crypto.randomUUID()}`,
+            readThroughMessageId: latestMessageId,
           })
-          return yield* repository.updateConversationState(next)
+          return gmailState ?? (yield* repository.updateConversationState(next))
         }),
     ),
   )

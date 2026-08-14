@@ -39,29 +39,36 @@ export type GardenMailExecutorPolicy = {
 /** Canonical first-match policy order: exact rules precede the broad block. */
 export const gardenMailExecutorPolicyRules = (
   connectionNames: readonly string[],
+  writableConnectionNames: readonly string[],
 ): ReadonlyArray<GardenMailExecutorPolicy> =>
-  connectionNames.flatMap((connectionName) => [
-    ...GARDEN_MAIL_EXECUTOR_READ_TOOLS.map((toolName) => ({
-      pattern: `google_gmail.user.${connectionName}.${toolName}`,
-      action: 'approve' as const,
-    })),
-    ...GARDEN_MAIL_EXECUTOR_WRITE_TOOLS.map((toolName) => ({
-      pattern: `google_gmail.user.${connectionName}.${toolName}`,
-      action: 'require_approval' as const,
-    })),
-    {
-      pattern: gardenMailExecutorConnectionPattern(connectionName),
-      action: 'block' as const,
-    },
-  ])
+  [...new Set(connectionNames)].sort().flatMap((connectionName) => {
+    const writable = new Set(writableConnectionNames).has(connectionName)
+    return [
+      ...GARDEN_MAIL_EXECUTOR_READ_TOOLS.map((toolName) => ({
+        pattern: `google_gmail.user.${connectionName}.${toolName}`,
+        action: 'approve' as const,
+      })),
+      ...(writable
+        ? GARDEN_MAIL_EXECUTOR_WRITE_TOOLS.map((toolName) => ({
+            pattern: `google_gmail.user.${connectionName}.${toolName}`,
+            action: 'require_approval' as const,
+          }))
+        : []),
+      {
+        pattern: gardenMailExecutorConnectionPattern(connectionName),
+        action: 'block' as const,
+      },
+    ]
+  })
 
 /** Mirrors Executor toolkit policy resolution for one scoped mail tool id. */
 export const resolveGardenMailExecutorPolicy = (
   toolId: string,
   connectionNames: readonly string[],
+  writableConnectionNames: readonly string[],
 ): ToolPolicyAction =>
-  gardenMailExecutorPolicyRules(connectionNames).find((policy) =>
-    matchPattern(policy.pattern, toolId),
+  gardenMailExecutorPolicyRules(connectionNames, writableConnectionNames).find(
+    (policy) => matchPattern(policy.pattern, toolId),
   )?.action ?? 'block'
 
 export type GardenMailApprovalTarget = {

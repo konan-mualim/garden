@@ -22,6 +22,7 @@ import { ingestImported } from './repository/import.ts'
 import {
   completeDraftDelivery,
   failDraftDelivery,
+  recordDeliveryStaging,
   recordDeliveryOutcome,
 } from './repository/outbound-finalize.ts'
 import { prepareDraftDelivery } from './repository/outbound.ts'
@@ -85,6 +86,7 @@ export const makeMailRepositoryLayer = (
       saveDraft: (input) => saveDraft(db, input),
       transitionDraft: (input) => transitionDraft(db, input),
       prepareDraftDelivery: (input) => prepareDraftDelivery(db, input),
+      recordDeliveryStaging: (input) => recordDeliveryStaging(db, input),
       completeDraftDelivery: (input) => completeDraftDelivery(db, input),
       failDraftDelivery: (input) => failDraftDelivery(db, input),
       recordDeliveryOutcome: (input) => recordDeliveryOutcome(db, input),

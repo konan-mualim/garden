@@ -1,0 +1,2 @@
+ALTER TABLE "mail_provider_state_mutation" ADD COLUMN "agent_id" uuid;--> statement-breakpoint
+ALTER TABLE "mail_provider_state_mutation" ADD CONSTRAINT "mail_provider_state_mutation_agent_id_agent_id_fk" FOREIGN KEY ("agent_id") REFERENCES "public"."agent"("id") ON DELETE no action ON UPDATE no action;

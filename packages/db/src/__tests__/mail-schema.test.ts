@@ -7,6 +7,7 @@ import {
   mailDraftActivity,
   mailMessage,
   mailMessageLocalDelivery,
+  mailProviderStateMutation,
   mailRecipient,
 } from '../schema/mail.js'
 import {
@@ -101,6 +102,7 @@ describe('Garden Mail database boundaries', () => {
     const stateConfig = getTableConfig(mailConversationState)
     const localDeliveryConfig = getTableConfig(mailMessageLocalDelivery)
     const visibleRecipientConfig = getTableConfig(mailRecipient)
+    const providerMutationConfig = getTableConfig(mailProviderStateMutation)
 
     expect(messageConfig.indexes.map((entry) => entry.config.name)).toContain(
       'mail_message_ingress_identity_unique',
@@ -139,5 +141,13 @@ describe('Garden Mail database boundaries', () => {
     expect(
       visibleRecipientConfig.columns.map((column) => column.name),
     ).not.toContain('local_address_id')
+    expect(
+      providerMutationConfig.indexes.map((entry) => entry.config.name),
+    ).toEqual(
+      expect.arrayContaining([
+        'mail_provider_state_mutation_idempotency_unique',
+        'mail_provider_state_mutation_active_unique',
+      ]),
+    )
   })
 })

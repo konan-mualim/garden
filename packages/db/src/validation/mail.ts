@@ -34,6 +34,8 @@ import {
   mailMessageLocalDelivery,
   mailMessageReplyTo,
   mailMessageSourceValues,
+  mailProviderStateMutation,
+  mailProviderStateMutationStatusValues,
   mailRecipient,
   mailRecipientKindValues,
 } from '../schema/mail.js'
@@ -54,6 +56,7 @@ export {
   mailMailboxStatusValues,
   mailMessageAuthorTypeValues,
   mailMessageSourceValues,
+  mailProviderStateMutationStatusValues,
   mailRecipientKindValues,
 } from '../schema/mail.js'
 
@@ -95,6 +98,9 @@ export const mailAttachmentDispositionSchema = z.enum(
 export const mailDeliveryStatusSchema = z.enum(mailDeliveryStatusValues)
 export const mailConversationActorTypeSchema = z.enum(
   mailConversationActorTypeValues,
+)
+export const mailProviderStateMutationStatusSchema = z.enum(
+  mailProviderStateMutationStatusValues,
 )
 
 const mailDomainFields = {
@@ -457,6 +463,7 @@ const mailDeliveryAttemptFields = {
   messageId: () => uuidSchema,
   attemptNumber: () => positiveIntSchema,
   provider: () => nonEmptyStringSchema,
+  providerSubmissionId: () => nonEmptyStringSchema.nullable(),
   providerAttemptId: () => nonEmptyStringSchema.nullable(),
   status: () => mailDeliveryStatusSchema,
   providerEvidence: () => providerEvidenceSchema.nullable(),
@@ -491,6 +498,30 @@ export const mailConversationStateInsertSchema = createInsertSchema(
 ).refine(hasMatchingActor, {
   message: 'actor type must match exactly one actor id',
 })
+
+const mailProviderStateMutationFields = {
+  id: () => uuidSchema,
+  workspaceId: () => uuidSchema,
+  syncAccountId: () => uuidSchema,
+  conversationId: () => uuidSchema,
+  memberId: () => uuidSchema,
+  agentId: () => uuidSchema.nullable(),
+  idempotencyKey: () => nonEmptyStringSchema,
+  providerThreadId: () => nonEmptyStringSchema,
+  addLabelIds: () => z.array(z.enum(['INBOX', 'UNREAD', 'STARRED'])),
+  removeLabelIds: () => z.array(z.enum(['INBOX', 'UNREAD', 'STARRED'])),
+  readThroughMessageId: () => uuidSchema.nullable(),
+  status: () => mailProviderStateMutationStatusSchema,
+  failureCode: () => nonEmptyStringSchema.nullable(),
+}
+export const mailProviderStateMutationSelectSchema = createSelectSchema(
+  mailProviderStateMutation,
+  mailProviderStateMutationFields,
+)
+export const mailProviderStateMutationInsertSchema = createInsertSchema(
+  mailProviderStateMutation,
+  mailProviderStateMutationFields,
+)
 
 /** Validates a member, agent, or system action actor stored in flat columns. */
 function hasMatchingActionActor(value: {

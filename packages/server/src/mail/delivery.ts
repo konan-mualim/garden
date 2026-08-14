@@ -8,6 +8,11 @@ import {
 } from '@garden/core/mail'
 import { Clock, Context, Effect, Layer, Schema } from 'effect'
 import { sha256 } from './content-addressing.ts'
+import {
+  GmailOutboundGateway,
+  sendStagedGmailDraft,
+  stageGmailDraft,
+} from './gmail-transport.ts'
 import { OutboundMail, type MailAttachment } from './model.ts'
 import { MailObjectStore, type MailObjectStoreService } from './object-store.ts'
 import {
@@ -58,6 +63,24 @@ export const MailDeliverySubmission = Schema.TaggedUnion({
 })
 export type MailDeliverySubmission = typeof MailDeliverySubmission.Type
 
+/** Serializable provider staging result cached before any irreversible send. */
+export const MailDeliveryStaging = Schema.TaggedUnion({
+  Direct: {
+    provider: ProviderKey,
+  },
+  GmailDraft: {
+    provider: Schema.Literal('gmail'),
+    providerSubmissionId: ProviderObjectId,
+  },
+  Failed: {
+    provider: ProviderKey,
+    code: Schema.NullOr(Schema.String),
+    message: Schema.String,
+    occurredAt: UtcTimestamp,
+  },
+})
+export type MailDeliveryStaging = typeof MailDeliveryStaging.Type
+
 /** Attachment bytes were absent, corrupt, or inconsistent with immutable metadata. */
 export class MailDeliveryContentError extends Schema.TaggedErrorClass<MailDeliveryContentError>()(
   'MailDeliveryContentError',
@@ -70,17 +93,27 @@ export class MailDeliveryContentError extends Schema.TaggedErrorClass<MailDelive
   },
 ) {}
 
-export type MailDeliveryError = MailRepositoryError
+export type MailDeliveryError = MailRepositoryError | MailTransportSendError
 
 export interface MailDeliveryService {
   /** Transactionally reserves immutable content and one delivery attempt. */
   readonly prepare: (
     input: RequestDraftDeliveryInput,
   ) => Effect.Effect<DeliveryPreparation, MailRepositoryError>
-  /** Performs the sole network side effect and returns a workflow-cacheable outcome. */
+  /** Creates a retry-safe provider token before the irreversible send step. */
+  readonly stagePrepared: (
+    delivery: PreparedDelivery,
+  ) => Effect.Effect<MailDeliveryStaging, MailTransportSendError>
+  /** Persists provider staging separately from the provider-side checkpoint. */
+  readonly recordStaging: (
+    delivery: PreparedDelivery,
+    staging: MailDeliveryStaging,
+  ) => Effect.Effect<void, MailRepositoryError>
+  /** Consumes staged provider state and returns a workflow-cacheable outcome. */
   readonly submitPrepared: (
     delivery: PreparedDelivery,
-  ) => Effect.Effect<MailDeliverySubmission>
+    staging: MailDeliveryStaging,
+  ) => Effect.Effect<MailDeliverySubmission, MailTransportSendError>
   /** Persists a cached submission outcome; safe to retry without sending again. */
   readonly completePrepared: (
     delivery: PreparedDelivery,
@@ -228,27 +261,33 @@ const buildOutboundMail = Effect.fn('MailDelivery.buildOutboundMail')(
 export const mailDeliveryLayer: Layer.Layer<
   MailDelivery,
   never,
-  MailRepository | MailObjectStore | MailTransport
+  MailRepository | MailObjectStore | MailTransport | GmailOutboundGateway
 > = Layer.effect(
   MailDelivery,
   Effect.gen(function* () {
     const repository = yield* MailRepository
     const store = yield* MailObjectStore
     const transport = yield* MailTransport
+    const gmail = yield* GmailOutboundGateway
     const prepare = Effect.fn('MailDelivery.prepare')(
       (input: RequestDraftDeliveryInput) =>
         repository.prepareDraftDelivery(input),
     )
 
-    const submitPrepared = Effect.fn('MailDelivery.submitPrepared')(function* (
+    const stagePrepared = Effect.fn('MailDelivery.stagePrepared')(function* (
       delivery: PreparedDelivery,
     ) {
       if (delivery.provider !== delivery.route.provider) {
-        return MailDeliverySubmission.cases.Failed.make({
+        return MailDeliveryStaging.cases.Failed.make({
           provider: delivery.provider,
           message: 'Prepared delivery route belongs to a different provider.',
           code: 'PROVIDER_MISMATCH',
           occurredAt: yield* nowTimestamp(),
+        })
+      }
+      if (delivery.route._tag === 'GardenHosted') {
+        return MailDeliveryStaging.cases.Direct.make({
+          provider: delivery.provider,
         })
       }
 
@@ -258,7 +297,7 @@ export const mailDeliveryLayer: Layer.Layer<
           nowTimestamp().pipe(
             Effect.map((occurredAt) => ({
               _tag: 'Failed' as const,
-              submission: MailDeliverySubmission.cases.Failed.make({
+              staging: MailDeliveryStaging.cases.Failed.make({
                 provider: delivery.provider,
                 code: 'CONTENT_UNAVAILABLE',
                 message: cause.message,
@@ -268,25 +307,134 @@ export const mailDeliveryLayer: Layer.Layer<
           ),
         ),
       )
-      if (outbound._tag === 'Failed') return outbound.submission
-      const submitted = yield* transport
-        .send({ route: delivery.route, mail: outbound.outbound })
-        .pipe(
-          Effect.map((receipt) => ({ _tag: 'Accepted' as const, receipt })),
-          Effect.catch((cause: MailTransportSendError) =>
-            nowTimestamp().pipe(
-              Effect.map((occurredAt) => ({
-                _tag: 'Failed' as const,
-                submission: MailDeliverySubmission.cases.Failed.make({
+      if (outbound._tag === 'Failed') return outbound.staging
+      const staged = yield* stageGmailDraft(
+        gmail,
+        {
+          syncAccountId: delivery.route.syncAccountId,
+          userId: delivery.route.userId,
+          executorIntegration: delivery.route.executorIntegration,
+          executorConnectionName: delivery.route.executorConnectionName,
+        },
+        outbound.outbound,
+        delivery.route.threadId,
+      ).pipe(
+        Effect.map((providerSubmissionId) => ({
+          _tag: 'Ready' as const,
+          providerSubmissionId,
+        })),
+        Effect.catch((cause) =>
+          cause.deliveryState === 'unknown'
+            ? Effect.fail(cause)
+            : nowTimestamp().pipe(
+                Effect.map((occurredAt) => ({
+                  _tag: 'Failed' as const,
+                  staging: MailDeliveryStaging.cases.Failed.make({
+                    provider: delivery.provider,
+                    code: cause.code ?? null,
+                    message: cause.message,
+                    occurredAt,
+                  }),
+                })),
+              ),
+        ),
+      )
+      if (staged._tag === 'Failed') return staged.staging
+      return MailDeliveryStaging.cases.GmailDraft.make({
+        provider: 'gmail',
+        providerSubmissionId: staged.providerSubmissionId,
+      })
+    })
+
+    const recordStaging = Effect.fn('MailDelivery.recordStaging')(
+      (delivery: PreparedDelivery, staging: MailDeliveryStaging) =>
+        staging._tag !== 'GmailDraft'
+          ? Effect.void
+          : repository.recordDeliveryStaging({
+              workspaceId: delivery.workspaceId,
+              messageId: delivery.messageId,
+              attemptId: delivery.attemptId,
+              provider: delivery.provider,
+              providerSubmissionId: staging.providerSubmissionId,
+            }),
+    )
+
+    const submitPrepared = Effect.fn('MailDelivery.submitPrepared')(function* (
+      delivery: PreparedDelivery,
+      staging: MailDeliveryStaging,
+    ) {
+      if (staging._tag === 'Failed') {
+        return MailDeliverySubmission.cases.Failed.make({ ...staging })
+      }
+      if (staging.provider !== delivery.provider) {
+        return MailDeliverySubmission.cases.Failed.make({
+          provider: delivery.provider,
+          message: 'Staged delivery belongs to a different provider.',
+          code: 'PROVIDER_MISMATCH',
+          occurredAt: yield* nowTimestamp(),
+        })
+      }
+
+      const send =
+        staging._tag === 'GmailDraft' && delivery.route._tag === 'Gmail'
+          ? sendStagedGmailDraft(
+              gmail,
+              {
+                syncAccountId: delivery.route.syncAccountId,
+                userId: delivery.route.userId,
+                executorIntegration: delivery.route.executorIntegration,
+                executorConnectionName: delivery.route.executorConnectionName,
+              },
+              staging.providerSubmissionId,
+              delivery.internetMessageId,
+            )
+          : staging._tag === 'Direct' && delivery.route._tag === 'GardenHosted'
+            ? buildOutboundMail(store, delivery).pipe(
+                Effect.flatMap((mail) =>
+                  transport.send({ route: delivery.route, mail }),
+                ),
+                Effect.mapError((cause) =>
+                  cause instanceof MailTransportSendError
+                    ? cause
+                    : new MailTransportSendError({
+                        provider: delivery.provider,
+                        operation: 'buildOutboundMail',
+                        deliveryState: 'definitive_failure',
+                        message: cause.message,
+                        code: 'CONTENT_UNAVAILABLE',
+                        cause,
+                      }),
+                ),
+              )
+            : Effect.fail(
+                new MailTransportSendError({
                   provider: delivery.provider,
-                  code: cause.code ?? null,
-                  message: cause.message,
-                  occurredAt,
+                  operation: 'route',
+                  deliveryState: 'definitive_failure',
+                  message:
+                    'Prepared delivery and provider staging do not match.',
+                  code: 'PROVIDER_MISMATCH',
                 }),
-              })),
-            ),
-          ),
-        )
+              )
+
+      const submitted = yield* send.pipe(
+        Effect.map((receipt) => ({ _tag: 'Accepted' as const, receipt })),
+        Effect.catch((cause: MailTransportSendError) =>
+          cause.deliveryState === 'unknown'
+            ? Effect.fail(cause)
+            : nowTimestamp().pipe(
+                Effect.map((occurredAt) => ({
+                  _tag: 'Failed' as const,
+                  submission: MailDeliverySubmission.cases.Failed.make({
+                    provider: delivery.provider,
+                    code: cause.code ?? null,
+                    message: cause.message,
+                    occurredAt,
+                  }),
+                })),
+              ),
+        ),
+      )
       if (submitted._tag === 'Failed') return submitted.submission
       if (submitted.receipt.provider !== delivery.provider) {
         return MailDeliverySubmission.cases.Failed.make({
@@ -370,7 +518,9 @@ export const mailDeliveryLayer: Layer.Layer<
     ) {
       const preparation = yield* prepare(input)
       if (preparation._tag === 'Ready') {
-        const submission = yield* submitPrepared(preparation.delivery)
+        const staging = yield* stagePrepared(preparation.delivery)
+        yield* recordStaging(preparation.delivery, staging)
+        const submission = yield* submitPrepared(preparation.delivery, staging)
         return yield* completePrepared(preparation.delivery, submission)
       }
       if (preparation._tag === 'InFlight') {
@@ -388,6 +538,8 @@ export const mailDeliveryLayer: Layer.Layer<
 
     return MailDelivery.of({
       prepare,
+      stagePrepared,
+      recordStaging,
       submitPrepared,
       completePrepared,
       deliver,

@@ -88,6 +88,7 @@ import {
   clearPersistedInboxMcpServersBeforeRestore,
   mailExecutorScopeChanged,
   readMailExecutorConnectionNames,
+  readWritableMailExecutorConnectionNames,
   replaceMailExecutorConnectionNames,
 } from './mail-runtime-scope'
 import { mcpRuntimeConfig } from './mcp-runtime-config'
@@ -105,8 +106,9 @@ import {
 } from './mail-tool-boundary'
 import { gmailProviderContext } from './mail-provider-context'
 import {
+  intersectMailAccess,
   MAIL_EXECUTOR_ACTIVE_SYNC_STATUSES,
-  minimumMailAccess,
+  mailExecutorConnectionScope,
   type MailAgentToolScope,
 } from './mail-tool-scope'
 import {
@@ -455,6 +457,11 @@ const MAIL_RUNTIME_CONFIG_SCHEMA_SQL = `
   );
   create table if not exists mail_executor_connection (
     connection_name text primary key
+  );
+  create table if not exists mail_executor_write_connection (
+    connection_name text primary key,
+    foreign key (connection_name) references mail_executor_connection(connection_name)
+      on delete cascade
   );
 `
 
@@ -1569,71 +1576,114 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
     return toolsForChatRuntime({ inboxRuntime, chatTools })
   }
 
-  /** Stores a random server-issued capability without exposing authority in state. */
-  async issueMailContextToken(
-    input: MailAgentConversationContext,
-  ): Promise<MailAgentContextToken> {
-    const alreadyMailRuntime = isMailRuntime(this.ctx.storage)
-    const [thread] = await this.getDb()
-      .select({
-        agentId: schema.chatThread.agentId,
-        workspaceId: schema.chatThread.workspaceId,
-        ownerUserId: schema.chatThread.ownerUserId,
-        title: schema.chatThread.title,
-        archivedAt: schema.chatThread.archivedAt,
-      })
-      .from(schema.chatThread)
-      .where(eq(schema.chatThread.runtimeKey, this.name))
-      .limit(1)
+  /**
+   * Resolves current Inbox authority from Postgres for every turn. Agent status,
+   * member identity, mailbox grants, and Gmail account status are deliberately
+   * read together instead of trusting the facet token or prior DO state. Gmail
+   * accounts remain restricted to the thread owner's Executor identity; shared
+   * mailboxes owned by another member require a separate delegation design.
+   */
+  private async resolveMailExecutorAuthority(
+    context: MailAgentConversationContext,
+  ) {
+    const [[thread], [member]] = await Promise.all([
+      this.getDb()
+        .select({
+          agentId: schema.chatThread.agentId,
+          workspaceId: schema.chatThread.workspaceId,
+          ownerUserId: schema.chatThread.ownerUserId,
+          title: schema.chatThread.title,
+          archivedAt: schema.chatThread.archivedAt,
+        })
+        .from(schema.chatThread)
+        .innerJoin(
+          schema.agent,
+          and(
+            eq(schema.agent.id, schema.chatThread.agentId),
+            eq(schema.agent.workspaceId, schema.chatThread.workspaceId),
+            eq(schema.agent.status, 'active'),
+          ),
+        )
+        .where(eq(schema.chatThread.runtimeKey, this.name))
+        .limit(1),
+      this.getDb()
+        .select({ id: schema.member.id })
+        .from(schema.member)
+        .where(
+          and(
+            eq(schema.member.id, context.memberId),
+            eq(schema.member.organizationId, context.workspaceId),
+            eq(schema.member.userId, context.ownerUserId),
+          ),
+        )
+        .limit(1),
+    ])
     if (
       !thread ||
-      thread.workspaceId !== input.workspaceId ||
-      thread.ownerUserId !== input.ownerUserId ||
+      !member ||
+      thread.workspaceId !== context.workspaceId ||
+      thread.ownerUserId !== context.ownerUserId ||
       thread.title !== 'Inbox agent' ||
       thread.archivedAt?.getTime() !== 0
     ) {
-      throw new Error('Mail context does not own this collaboration thread')
+      throw new Error('Mail context does not own an active collaboration agent')
     }
+
     const [memberAccess, agentAccess] = await Promise.all([
       this.getDb()
-        .select({ mailboxId: schema.mailMailboxAccess.mailboxId })
+        .select({
+          mailboxId: schema.mailMailboxAccess.mailboxId,
+          accessLevel: schema.mailMailboxAccess.accessLevel,
+        })
         .from(schema.mailMailboxAccess)
         .where(
           and(
-            eq(schema.mailMailboxAccess.workspaceId, input.workspaceId),
+            eq(schema.mailMailboxAccess.workspaceId, context.workspaceId),
             eq(schema.mailMailboxAccess.actorType, 'member'),
-            eq(schema.mailMailboxAccess.memberId, input.memberId),
+            eq(schema.mailMailboxAccess.memberId, context.memberId),
           ),
         ),
       this.getDb()
-        .select({ mailboxId: schema.mailMailboxAccess.mailboxId })
+        .select({
+          mailboxId: schema.mailMailboxAccess.mailboxId,
+          accessLevel: schema.mailMailboxAccess.accessLevel,
+        })
         .from(schema.mailMailboxAccess)
         .where(
           and(
-            eq(schema.mailMailboxAccess.workspaceId, input.workspaceId),
+            eq(schema.mailMailboxAccess.workspaceId, context.workspaceId),
             eq(schema.mailMailboxAccess.actorType, 'agent'),
             eq(schema.mailMailboxAccess.agentId, thread.agentId),
           ),
         ),
     ])
-    const memberMailboxIds = new Set(
-      memberAccess.map((access) => access.mailboxId),
+    const decodeAccess = (access: {
+      readonly mailboxId: string
+      readonly accessLevel: unknown
+    }) => ({
+      mailboxId: access.mailboxId,
+      accessLevel: Schema.decodeUnknownSync(MailboxAccessLevel)(
+        access.accessLevel,
+      ),
+    })
+    const mailboxAccess = intersectMailAccess(
+      memberAccess.map(decodeAccess),
+      agentAccess.map(decodeAccess),
     )
-    const mailboxIds = agentAccess
-      .map((access) => access.mailboxId)
-      .filter((mailboxId) => memberMailboxIds.has(mailboxId))
+    const mailboxIds = mailboxAccess.map((access) => access.mailboxId)
     if (mailboxIds.length === 0) {
       throw new Error('Shared member and agent mailbox access not found')
     }
     const syncAccounts = await this.getDb()
       .select({
         connectionName: schema.mailSyncAccount.executorConnectionName,
+        mailboxId: schema.mailSyncAccount.mailboxId,
       })
       .from(schema.mailSyncAccount)
       .where(
         and(
-          eq(schema.mailSyncAccount.workspaceId, input.workspaceId),
-          eq(schema.mailSyncAccount.userId, input.ownerUserId),
+          eq(schema.mailSyncAccount.workspaceId, context.workspaceId),
+          eq(schema.mailSyncAccount.userId, context.ownerUserId),
           eq(schema.mailSyncAccount.provider, 'gmail'),
           eq(schema.mailSyncAccount.executorIntegration, 'google_gmail'),
           inArray(
@@ -1643,26 +1693,129 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
           inArray(schema.mailSyncAccount.mailboxId, mailboxIds),
         ),
       )
-    const connectionNames = [
-      ...new Set(
-        syncAccounts
-          .map((account) => account.connectionName.trim())
-          .filter(Boolean),
-      ),
-    ].sort()
+    const { connectionNames, writableConnectionNames } =
+      mailExecutorConnectionScope(mailboxAccess, syncAccounts)
     if (
       connectionNames.length === 0 ||
       connectionNames.some((name) => !/^[a-zA-Z0-9_-]+$/.test(name))
     ) {
       throw new Error('Authorized Gmail connection not found')
     }
+    const toolkitSlug = await gardenMailExecutorToolkitSlug({
+      workspaceId: context.workspaceId,
+      userId: context.ownerUserId,
+      agentId: thread.agentId,
+      connectionNames,
+      writableConnectionNames,
+    })
+    return {
+      agentId: thread.agentId,
+      connectionNames,
+      writableConnectionNames,
+      toolkitSlug,
+      mailboxes: mailboxAccess.map((access) => ({
+        mailboxId: MailboxId.make(access.mailboxId),
+        accessLevel: access.accessLevel,
+      })),
+    }
+  }
+
+  /**
+   * Atomically persists one exact Inbox authority before rebuilding MCP tools.
+   * A changed member/agent grant or provider status receives a new immutable
+   * toolkit slug and remote Executor session. Failed reloads restore the prior
+   * local scope so a later turn cannot accidentally reuse half-written state.
+   */
+  private async prepareMailExecutorAuthority(
+    authority: Awaited<
+      ReturnType<ChatSubAgent['resolveMailExecutorAuthority']>
+    >,
+  ) {
+    const [previousConfig] = Array.from(
+      this.ctx.storage.sql.exec(
+        `select toolkit_slug from mail_runtime_config where singleton = 1`,
+      ),
+    )
+    const previousToolkitSlug = previousConfig
+      ? String(previousConfig.toolkit_slug)
+      : null
     const previousConnectionNames = readMailExecutorConnectionNames(
       this.ctx.storage.sql,
     )
-    const executorScopeChanged = mailExecutorScopeChanged(
-      previousConnectionNames,
-      connectionNames,
-    )
+    const previousWritableConnectionNames =
+      readWritableMailExecutorConnectionNames(this.ctx.storage.sql)
+    const scopeChanged =
+      previousToolkitSlug !== authority.toolkitSlug ||
+      mailExecutorScopeChanged(
+        previousConnectionNames,
+        authority.connectionNames,
+        previousWritableConnectionNames,
+        authority.writableConnectionNames,
+      )
+    if (!scopeChanged) {
+      const prepared =
+        await this.mcpConnectionPreparer.ensureLoaded('mail-turn')
+      if (prepared.isErr()) {
+        throw new Error('Garden could not prepare Inbox agent tools', {
+          cause: prepared.error,
+        })
+      }
+      return
+    }
+
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `
+          insert into mail_runtime_config (singleton, runtime_kind, toolkit_slug)
+          values (1, 'inbox', ?)
+          on conflict (singleton) do update set
+            runtime_kind = excluded.runtime_kind,
+            toolkit_slug = excluded.toolkit_slug
+        `,
+        authority.toolkitSlug,
+      )
+      replaceMailExecutorConnectionNames(
+        this.ctx.storage.sql,
+        authority.connectionNames,
+        authority.writableConnectionNames,
+      )
+    })
+    const prepared = await this.mcpConnectionPreparer.reload('mail-turn')
+    if (prepared.isOk()) return
+
+    this.ctx.storage.transactionSync(() => {
+      if (previousToolkitSlug === null) {
+        this.ctx.storage.sql.exec(
+          'delete from mail_runtime_config where singleton = 1',
+        )
+      } else {
+        this.ctx.storage.sql.exec(
+          `
+            insert into mail_runtime_config (singleton, runtime_kind, toolkit_slug)
+            values (1, 'inbox', ?)
+            on conflict (singleton) do update set
+              runtime_kind = excluded.runtime_kind,
+              toolkit_slug = excluded.toolkit_slug
+          `,
+          previousToolkitSlug,
+        )
+      }
+      replaceMailExecutorConnectionNames(
+        this.ctx.storage.sql,
+        previousConnectionNames,
+        previousWritableConnectionNames,
+      )
+    })
+    throw new Error('Garden could not prepare Inbox agent tools', {
+      cause: prepared.error,
+    })
+  }
+
+  /** Stores a random server-issued capability without exposing authority in state. */
+  async issueMailContextToken(
+    input: MailAgentConversationContext,
+  ): Promise<MailAgentContextToken> {
+    const authority = await this.resolveMailExecutorAuthority(input)
     const now = new Date()
     const nowIso = now.toISOString()
     const expiresAt = new Date(
@@ -1715,45 +1868,16 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
       nowIso,
       expiresAt,
     )
-    const toolkitSlug = await gardenMailExecutorToolkitSlug({
-      workspaceId: input.workspaceId,
-      userId: input.ownerUserId,
-      agentId: thread.agentId,
+    const prepared = await Result.tryPromise({
+      try: () => this.prepareMailExecutorAuthority(authority),
+      catch: (cause) => cause,
     })
-    this.ctx.storage.sql.exec(
-      `
-        insert into mail_runtime_config (singleton, runtime_kind, toolkit_slug)
-        values (1, 'inbox', ?)
-        on conflict (singleton) do update set
-          runtime_kind = excluded.runtime_kind,
-          toolkit_slug = excluded.toolkit_slug
-      `,
-      toolkitSlug,
-    )
-    replaceMailExecutorConnectionNames(this.ctx.storage.sql, connectionNames)
-    const requiresReload = !alreadyMailRuntime || executorScopeChanged
-    const prepared = requiresReload
-      ? await this.mcpConnectionPreparer.reload('mail-turn')
-      : await this.mcpConnectionPreparer.ensureLoaded('mail-turn')
     if (prepared.isErr()) {
       this.ctx.storage.sql.exec(
-        'delete from mail_context_token where token = ?',
+        'delete from mail_context_token where token = ? and consumed_at is null',
         token,
       )
-      if (requiresReload) {
-        if (alreadyMailRuntime) {
-          replaceMailExecutorConnectionNames(
-            this.ctx.storage.sql,
-            previousConnectionNames,
-          )
-        } else {
-          this.ctx.storage.sql.exec(
-            'delete from mail_runtime_config where singleton = 1',
-          )
-          replaceMailExecutorConnectionNames(this.ctx.storage.sql, [])
-        }
-      }
-      throw new Error('Garden could not prepare Inbox agent tools', {
+      throw new Error('Garden could not issue Inbox agent context', {
         cause: prepared.error,
       })
     }
@@ -1955,90 +2079,12 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
             },
       ),
     )
-    const [thread] = await this.getDb()
-      .select({
-        agentId: schema.chatThread.agentId,
-        workspaceId: schema.chatThread.workspaceId,
-        ownerUserId: schema.chatThread.ownerUserId,
-        title: schema.chatThread.title,
-        archivedAt: schema.chatThread.archivedAt,
-      })
-      .from(schema.chatThread)
-      .where(eq(schema.chatThread.runtimeKey, this.name))
-      .limit(1)
-    const [member] = await this.getDb()
-      .select({ id: schema.member.id })
-      .from(schema.member)
-      .where(
-        and(
-          eq(schema.member.id, context.memberId),
-          eq(schema.member.organizationId, context.workspaceId),
-          eq(schema.member.userId, context.ownerUserId),
-        ),
-      )
-      .limit(1)
-    if (
-      !thread ||
-      !member ||
-      thread.workspaceId !== context.workspaceId ||
-      thread.ownerUserId !== context.ownerUserId ||
-      thread.title !== 'Inbox agent' ||
-      thread.archivedAt?.getTime() !== 0
-    ) {
-      throw new Error('Mail context does not own this collaboration thread')
-    }
-
-    const memberAccess = await this.getDb()
-      .select({
-        mailboxId: schema.mailMailboxAccess.mailboxId,
-        accessLevel: schema.mailMailboxAccess.accessLevel,
-      })
-      .from(schema.mailMailboxAccess)
-      .where(
-        and(
-          eq(schema.mailMailboxAccess.workspaceId, context.workspaceId),
-          eq(schema.mailMailboxAccess.actorType, 'member'),
-          eq(schema.mailMailboxAccess.memberId, context.memberId),
-        ),
-      )
-    const memberMailboxAccess = new Map(
-      memberAccess.map((access) => [access.mailboxId, access.accessLevel]),
-    )
-    const agentAccess = await this.getDb()
-      .select({
-        mailboxId: schema.mailMailboxAccess.mailboxId,
-        accessLevel: schema.mailMailboxAccess.accessLevel,
-      })
-      .from(schema.mailMailboxAccess)
-      .where(
-        and(
-          eq(schema.mailMailboxAccess.workspaceId, context.workspaceId),
-          eq(schema.mailMailboxAccess.actorType, 'agent'),
-          eq(schema.mailMailboxAccess.agentId, thread.agentId),
-        ),
-      )
-    const mailboxes = agentAccess.flatMap((agentMailbox) => {
-      const memberAccessLevel = memberMailboxAccess.get(agentMailbox.mailboxId)
-      return memberAccessLevel === undefined
-        ? []
-        : [
-            {
-              mailboxId: MailboxId.make(agentMailbox.mailboxId),
-              accessLevel: minimumMailAccess(
-                Schema.decodeUnknownSync(MailboxAccessLevel)(memberAccessLevel),
-                Schema.decodeUnknownSync(MailboxAccessLevel)(
-                  agentMailbox.accessLevel,
-                ),
-              ),
-            },
-          ]
-    })
-    if (mailboxes.length === 0) {
-      throw new Error('Shared member and agent mailbox access not found')
-    }
+    const authority = await this.resolveMailExecutorAuthority(context)
     if (
       context._tag === 'Conversation' &&
-      !mailboxes.some((mailbox) => mailbox.mailboxId === context.mailboxId)
+      !authority.mailboxes.some(
+        (mailbox) => mailbox.mailboxId === context.mailboxId,
+      )
     ) {
       throw new Error('Mail conversation access was revoked')
     }
@@ -2058,6 +2104,7 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
         throw new Error('Mail conversation access was revoked')
       }
     }
+    await this.prepareMailExecutorAuthority(authority)
     if (tokenUse._tag === 'Consume') {
       const consumeAt = new Date().toISOString()
       const consumed = this.ctx.storage.sql.exec(
@@ -2093,7 +2140,7 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
     return {
       context,
       scope: {
-        mailboxes,
+        mailboxes: authority.mailboxes,
         selectedConversationId:
           context._tag === 'Conversation' ? context.conversationId : null,
       },
@@ -3408,6 +3455,8 @@ export class ChatSubAgent extends Think<AgentRuntimeEnv> {
           ),
           (row) => String(row.connection_name),
         ),
+      getExecutorToolkitWritableConnectionNames: () =>
+        readWritableMailExecutorConnectionNames(this.ctx.storage.sql),
       removeMcpServer: this.removeMcpServer.bind(this),
     }
     this.mcpController = new RuntimeMcpController(host)

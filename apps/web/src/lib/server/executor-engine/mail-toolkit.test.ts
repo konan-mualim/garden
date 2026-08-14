@@ -132,28 +132,51 @@ describe('Garden Mail Executor toolkit', () => {
 
   it('resolves exact reads and writes before the broad Gmail block', () => {
     const connections = ['gmail_personal']
+    const writableConnections = ['gmail_personal']
     expect(
       resolveGardenMailExecutorPolicy(
         'google_gmail.user.gmail_personal.gmail.users.threads.get',
         connections,
+        writableConnections,
       ),
     ).toBe('approve')
     expect(
       resolveGardenMailExecutorPolicy(
         'google_gmail.user.gmail_personal.gmail.users.threads.modify',
         connections,
+        writableConnections,
       ),
     ).toBe('require_approval')
     expect(
       resolveGardenMailExecutorPolicy(
         'google_gmail.user.gmail_personal.gmail.users.messages.delete',
         connections,
+        writableConnections,
       ),
     ).toBe('block')
     expect(
       resolveGardenMailExecutorPolicy(
         'google_calendar.user.calendar.calendar.events.list',
         connections,
+        writableConnections,
+      ),
+    ).toBe('block')
+  })
+
+  it('exposes reads but blocks approval-backed mutations for viewer connections', () => {
+    const connections = ['gmail_viewer']
+    expect(
+      resolveGardenMailExecutorPolicy(
+        'google_gmail.user.gmail_viewer.gmail.users.threads.get',
+        connections,
+        [],
+      ),
+    ).toBe('approve')
+    expect(
+      resolveGardenMailExecutorPolicy(
+        'google_gmail.user.gmail_viewer.gmail.users.threads.modify',
+        connections,
+        [],
       ),
     ).toBe('block')
   })

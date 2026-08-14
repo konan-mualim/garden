@@ -10,6 +10,8 @@ describe('Garden Mail Executor toolkit scope', () => {
       workspaceId: 'workspace-1',
       userId: 'user-1',
       agentId: 'agent-1',
+      connectionNames: ['gmail-second', 'gmail-first', 'gmail-first'],
+      writableConnectionNames: ['gmail-second'],
     }
 
     const first = await gardenMailExecutorToolkitSlug(authority)
@@ -18,10 +20,20 @@ describe('Garden Mail Executor toolkit scope', () => {
       ...authority,
       agentId: 'agent-2',
     })
+    const reordered = await gardenMailExecutorToolkitSlug({
+      ...authority,
+      connectionNames: ['gmail-first', 'gmail-second'],
+    })
+    const viewerOnly = await gardenMailExecutorToolkitSlug({
+      ...authority,
+      writableConnectionNames: [],
+    })
 
     expect(first).toBe(repeated)
+    expect(reordered).toBe(first)
     expect(isGardenMailExecutorToolkit(first)).toBe(true)
     expect(anotherAgent).not.toBe(first)
+    expect(viewerOnly).not.toBe(first)
     expect(isGardenMailExecutorToolkit('garden-mail')).toBe(false)
   })
 })

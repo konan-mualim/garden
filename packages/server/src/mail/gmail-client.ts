@@ -61,21 +61,45 @@ export interface GmailRawMessage extends Schema.Schema.Type<
 > {}
 
 /** Gmail accepts complete RFC 5322 bytes encoded as base64url. */
-export const GmailSendMessageInput = Schema.Struct({
+export const GmailDraftMessageInput = Schema.Struct({
   raw: NonEmptyString,
   threadId: Schema.optionalKey(NonEmptyString),
 })
-export interface GmailSendMessageInput extends Schema.Schema.Type<
-  typeof GmailSendMessageInput
+export interface GmailDraftMessageInput extends Schema.Schema.Type<
+  typeof GmailDraftMessageInput
 > {}
 
-export const GmailSendMessageResponse = Schema.Struct({
+export const GmailMessageResponse = Schema.Struct({
   id: NonEmptyString,
   threadId: NonEmptyString,
   labelIds: Schema.optionalKey(Schema.Array(NonEmptyString)),
 })
-export interface GmailSendMessageResponse extends Schema.Schema.Type<
-  typeof GmailSendMessageResponse
+export interface GmailMessageResponse extends Schema.Schema.Type<
+  typeof GmailMessageResponse
+> {}
+
+/** Creates the one-shot provider resource later consumed by drafts.send. */
+export const GmailCreateDraftInput = Schema.Struct({
+  message: GmailDraftMessageInput,
+})
+export interface GmailCreateDraftInput extends Schema.Schema.Type<
+  typeof GmailCreateDraftInput
+> {}
+
+export const GmailCreateDraftResponse = Schema.Struct({
+  id: NonEmptyString,
+  message: GmailMessageResponse,
+})
+export interface GmailCreateDraftResponse extends Schema.Schema.Type<
+  typeof GmailCreateDraftResponse
+> {}
+
+/** Sending by immutable draft id makes Workflow retries target one resource. */
+export const GmailSendDraftInput = Schema.Struct({
+  id: NonEmptyString,
+})
+export interface GmailSendDraftInput extends Schema.Schema.Type<
+  typeof GmailSendDraftInput
 > {}
 
 export const GmailModifyMessageInput = Schema.Struct({
@@ -173,7 +197,8 @@ export const GmailApiOperation = Schema.Literals([
   'getProfile',
   'getRawMessage',
   'listHistory',
-  'sendMessage',
+  'createDraft',
+  'sendDraft',
   'modifyMessage',
   'modifyThread',
 ])
@@ -207,9 +232,12 @@ export interface GmailClientService {
   readonly listHistory: (
     input: GmailListHistoryInput,
   ) => Effect.Effect<GmailListHistoryResponse, GmailApiError>
-  readonly sendMessage: (
-    input: GmailSendMessageInput,
-  ) => Effect.Effect<GmailSendMessageResponse, GmailApiError>
+  readonly createDraft: (
+    input: GmailCreateDraftInput,
+  ) => Effect.Effect<GmailCreateDraftResponse, GmailApiError>
+  readonly sendDraft: (
+    input: GmailSendDraftInput,
+  ) => Effect.Effect<GmailMessageResponse, GmailApiError>
   readonly modifyMessage: (
     input: GmailModifyMessageInput,
   ) => Effect.Effect<GmailModifyMessageResponse, GmailApiError>
@@ -369,24 +397,44 @@ export const makeGmailClient = Effect.fn('GmailClient.make')(function* (
         GmailListHistoryResponse,
       )
     }),
-    sendMessage: Effect.fn('GmailClient.sendMessage')(function* (input) {
+    createDraft: Effect.fn('GmailClient.createDraft')(function* (input) {
       const request = yield* HttpClientRequest.schemaBodyJson(
-        GmailSendMessageInput,
-      )(HttpClientRequest.post('/users/me/messages/send'), input).pipe(
+        GmailCreateDraftInput,
+      )(HttpClientRequest.post('/users/me/drafts'), input).pipe(
         Effect.mapError(
           () =>
             new GmailApiError({
-              operation: 'sendMessage',
+              operation: 'createDraft',
               reason: 'invalid_response',
-              message: 'Gmail send request could not be encoded.',
+              message: 'Gmail draft request could not be encoded.',
             }),
         ),
       )
       return yield* executeJson(
         client,
-        'sendMessage',
+        'createDraft',
         request,
-        GmailSendMessageResponse,
+        GmailCreateDraftResponse,
+      )
+    }),
+    sendDraft: Effect.fn('GmailClient.sendDraft')(function* (input) {
+      const request = yield* HttpClientRequest.schemaBodyJson(
+        GmailSendDraftInput,
+      )(HttpClientRequest.post('/users/me/drafts/send'), input).pipe(
+        Effect.mapError(
+          () =>
+            new GmailApiError({
+              operation: 'sendDraft',
+              reason: 'invalid_response',
+              message: 'Gmail draft-send request could not be encoded.',
+            }),
+        ),
+      )
+      return yield* executeJson(
+        client,
+        'sendDraft',
+        request,
+        GmailMessageResponse,
       )
     }),
     modifyMessage: Effect.fn('GmailClient.modifyMessage')(function* (input) {

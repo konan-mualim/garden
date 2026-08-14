@@ -85,6 +85,16 @@ describe('GmailClient', () => {
         },
         {
           body: {
+            id: 'gmail-draft-1',
+            message: {
+              id: 'draft-message-1',
+              threadId: 'thread-1',
+              labelIds: ['DRAFT'],
+            },
+          },
+        },
+        {
+          body: {
             id: 'sent-message-1',
             threadId: 'thread-1',
             labelIds: ['SENT'],
@@ -130,11 +140,17 @@ describe('GmailClient', () => {
           }),
         ).toMatchObject({ historyId: '103' })
         expect(
-          yield* client.sendMessage({
-            raw: 'RnJvbTogcGVyc29uQGV4YW1wbGUuY29t',
-            threadId: 'thread-1',
+          yield* client.createDraft({
+            message: {
+              raw: 'RnJvbTogcGVyc29uQGV4YW1wbGUuY29t',
+              threadId: 'thread-1',
+            },
           }),
-        ).toMatchObject({ id: 'sent-message-1', threadId: 'thread-1' })
+        ).toMatchObject({ id: 'gmail-draft-1' })
+        expect(yield* client.sendDraft({ id: 'gmail-draft-1' })).toMatchObject({
+          id: 'sent-message-1',
+          threadId: 'thread-1',
+        })
         expect(
           yield* client.modifyMessage({
             messageId: 'message/1',
@@ -169,9 +185,10 @@ describe('GmailClient', () => {
             'GET',
             'https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=101&maxResults=500&pageToken=history-page&labelId=INBOX&historyTypes=messageAdded&historyTypes=labelAdded',
           ],
+          ['POST', 'https://gmail.googleapis.com/gmail/v1/users/me/drafts'],
           [
             'POST',
-            'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+            'https://gmail.googleapis.com/gmail/v1/users/me/drafts/send',
           ],
           [
             'POST',
@@ -182,16 +199,27 @@ describe('GmailClient', () => {
             'https://gmail.googleapis.com/gmail/v1/users/me/threads/thread%2F1/modify',
           ],
         ])
-        const recordedSendRequest = fixture.requests[4]
+        const recordedDraftRequest = fixture.requests[4]
+        if (recordedDraftRequest === undefined) {
+          return yield* Effect.die('Expected Gmail draft request.')
+        }
+        const draftRequest =
+          yield* HttpClientRequest.toWeb(recordedDraftRequest)
+        expect(yield* Effect.promise(() => draftRequest.json())).toEqual({
+          message: {
+            raw: 'RnJvbTogcGVyc29uQGV4YW1wbGUuY29t',
+            threadId: 'thread-1',
+          },
+        })
+        const recordedSendRequest = fixture.requests[5]
         if (recordedSendRequest === undefined) {
-          return yield* Effect.die('Expected Gmail send request.')
+          return yield* Effect.die('Expected Gmail draft-send request.')
         }
         const sendRequest = yield* HttpClientRequest.toWeb(recordedSendRequest)
         expect(yield* Effect.promise(() => sendRequest.json())).toEqual({
-          raw: 'RnJvbTogcGVyc29uQGV4YW1wbGUuY29t',
-          threadId: 'thread-1',
+          id: 'gmail-draft-1',
         })
-        const recordedModifyRequest = fixture.requests[5]
+        const recordedModifyRequest = fixture.requests[6]
         if (recordedModifyRequest === undefined) {
           return yield* Effect.die('Expected Gmail modify request.')
         }
@@ -202,7 +230,7 @@ describe('GmailClient', () => {
           addLabelIds: ['STARRED'],
           removeLabelIds: ['UNREAD'],
         })
-        const recordedThreadRequest = fixture.requests[6]
+        const recordedThreadRequest = fixture.requests[7]
         if (recordedThreadRequest === undefined) {
           return yield* Effect.die('Expected Gmail thread modify request.')
         }

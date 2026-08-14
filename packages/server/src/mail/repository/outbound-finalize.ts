@@ -8,9 +8,68 @@ import {
   MailRepositoryNotFoundError,
   type CompleteDraftDeliveryInput,
   type FailDraftDeliveryInput,
+  type RecordDeliveryStagingInput,
 } from './contracts.ts'
 import { appendDeliveryActivity } from './outbound.ts'
 import { databaseEffect, inTransaction } from './shared.ts'
+
+/** Persists the provider's one-shot submission token before sending it. */
+export const recordDeliveryStaging = Effect.fn(
+  'MailRepository.recordDeliveryStaging',
+)(function* (db: GardenDatabase, input: RecordDeliveryStagingInput) {
+  yield* inTransaction(db, 'recordDeliveryStaging', (tx) =>
+    Effect.gen(function* () {
+      const attempts = yield* databaseEffect('recordStaging.findAttempt', () =>
+        tx
+          .select()
+          .from(mailDeliveryAttempt)
+          .where(
+            and(
+              eq(mailDeliveryAttempt.workspaceId, input.workspaceId),
+              eq(mailDeliveryAttempt.id, input.attemptId),
+              eq(mailDeliveryAttempt.messageId, input.messageId),
+              eq(mailDeliveryAttempt.provider, input.provider),
+            ),
+          )
+          .limit(1)
+          .for('update'),
+      )
+      const attempt = attempts[0]
+      if (attempt === undefined) {
+        return yield* new MailRepositoryNotFoundError({
+          entity: 'deliveryAttempt',
+          id: input.attemptId,
+          operation: 'recordDeliveryStaging',
+          message: 'Delivery attempt does not exist.',
+        })
+      }
+      if (attempt.providerSubmissionId === input.providerSubmissionId) return
+      if (
+        attempt.status !== 'queued' ||
+        attempt.providerSubmissionId !== null
+      ) {
+        return yield* new MailRepositoryInvariantError({
+          operation: 'recordDeliveryStaging',
+          message: 'Delivery attempt was already staged differently.',
+        })
+      }
+      yield* databaseEffect('recordStaging.updateAttempt', () =>
+        tx
+          .update(mailDeliveryAttempt)
+          .set({
+            providerSubmissionId: input.providerSubmissionId,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(mailDeliveryAttempt.id, input.attemptId),
+              eq(mailDeliveryAttempt.status, 'queued'),
+            ),
+          ),
+      )
+    }),
+  )
+})
 
 /** Records provider acceptance and finalizes the draft exactly once. */
 export const completeDraftDelivery = Effect.fn(

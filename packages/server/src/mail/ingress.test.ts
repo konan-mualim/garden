@@ -109,6 +109,7 @@ const repositoryLayer = (
     saveDraft: unavailable,
     transitionDraft: unavailable,
     prepareDraftDelivery: unavailable,
+    recordDeliveryStaging: unavailable,
     completeDraftDelivery: unavailable,
     failDraftDelivery: unavailable,
     recordDeliveryOutcome: unavailable,

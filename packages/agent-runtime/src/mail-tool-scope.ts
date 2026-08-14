@@ -3,6 +3,12 @@ import type {
   MailboxAccessLevel,
   MailboxId,
 } from '@garden/core/mail'
+export {
+  intersectMailExecutorAccess as intersectMailAccess,
+  mailExecutorConnectionAuthority as mailExecutorConnectionScope,
+  minimumMailExecutorAccess as minimumMailAccess,
+  type MailExecutorAccessGrant as MailAccessGrant,
+} from '@garden/core/mail'
 
 export type MailAgentToolScope = {
   readonly mailboxes: ReadonlyArray<{
@@ -19,13 +25,3 @@ export const MAIL_EXECUTOR_ACTIVE_SYNC_STATUSES = [
   'ready',
   'degraded',
 ] as const
-
-const mailAccessRank: Readonly<Record<typeof MailboxAccessLevel.Type, number>> =
-  { viewer: 0, editor: 1, owner: 2 }
-
-/** Returns the less-privileged grant from member and agent access rows. */
-export const minimumMailAccess = (
-  member: typeof MailboxAccessLevel.Type,
-  agent: typeof MailboxAccessLevel.Type,
-): typeof MailboxAccessLevel.Type =>
-  mailAccessRank[member] <= mailAccessRank[agent] ? member : agent

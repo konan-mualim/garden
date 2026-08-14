@@ -115,6 +115,7 @@ describe('MailTransport', () => {
       const expected = new MailTransportSendError({
         provider: 'test',
         operation: 'send',
+        deliveryState: 'definitive_failure',
         message: 'planned failure',
         code: 'TEST_FAILURE',
       })

@@ -6,19 +6,21 @@ import {
   ProviderObjectId,
   UserId,
 } from '@garden/core/mail'
-import { Context, Effect, Layer, Schema } from 'effect'
-import { CLOUDFLARE_MAIL_PROVIDER, sendCloudflareMail } from './cloudflare.ts'
+import { Context, Effect, Schema } from 'effect'
 import {
   GmailApiError,
-  GmailSendMessageInput,
-  GmailSendMessageResponse,
+  GmailCreateDraftInput,
+  type GmailCreateDraftResponse,
+  type GmailMessageReference,
+  type GmailMessageResponse,
+  GmailSendDraftInput,
 } from './gmail-client.ts'
 import type {
   MailAttachment,
   MailTransportAddress,
   OutboundMail,
 } from './model.ts'
-import { MailTransport, MailTransportSendError } from './transport.ts'
+import { MailTransportSendError } from './transport.ts'
 
 export const GmailOutboundAccount = Schema.Struct({
   syncAccountId: MailSyncAccountId,
@@ -45,12 +47,28 @@ export class GmailOutboundGatewayError extends Schema.TaggedErrorClass<GmailOutb
 ) {}
 
 export interface GmailOutboundGatewayService {
-  /** Runs the Gmail client call inside the host's credential-owned scope. */
-  readonly send: (
+  /** Creates the provider-owned one-shot draft consumed by durable delivery. */
+  readonly createDraft: (
     account: GmailOutboundAccount,
-    input: GmailSendMessageInput,
+    input: GmailCreateDraftInput,
   ) => Effect.Effect<
-    GmailSendMessageResponse,
+    GmailCreateDraftResponse,
+    GmailOutboundGatewayError | GmailApiError
+  >
+  /** Consumes one stable Gmail draft id; retrying cannot send a second draft. */
+  readonly sendDraft: (
+    account: GmailOutboundAccount,
+    input: GmailSendDraftInput,
+  ) => Effect.Effect<
+    GmailMessageResponse,
+    GmailOutboundGatewayError | GmailApiError
+  >
+  /** Reconciles an ambiguous send through Garden's stable RFC Message-ID. */
+  readonly findSentMessages: (
+    account: GmailOutboundAccount,
+    internetMessageId: string,
+  ) => Effect.Effect<
+    ReadonlyArray<GmailMessageReference>,
     GmailOutboundGatewayError | GmailApiError
   >
 }
@@ -186,63 +204,137 @@ export const gmailRawBase64Url = (mail: OutboundMail): string =>
     .replace(/\//g, '_')
     .replace(/=+$/g, '')
 
-/** Builds the dual Cloudflare/Gmail transport used by the durable send Workflow. */
-export const makeRoutedMailTransportLayer = (
-  cloudflareBinding: SendEmail,
-): Layer.Layer<MailTransport, never, GmailOutboundGateway> =>
-  Layer.effect(
-    MailTransport,
-    Effect.gen(function* () {
-      const gmail = yield* GmailOutboundGateway
-      return MailTransport.of({
-        provider: 'routed',
-        send: Effect.fn('RoutedMailTransport.send')(function* (request) {
-          if (request.route._tag === 'GardenHosted') {
-            if (request.route.provider !== CLOUDFLARE_MAIL_PROVIDER) {
-              return yield* new MailTransportSendError({
-                provider: request.route.provider,
-                operation: 'route',
-                code: 'UNSUPPORTED_PROVIDER',
-                message: 'Garden-hosted sender has no configured transport.',
-              })
-            }
-            return yield* sendCloudflareMail(cloudflareBinding, request.mail)
-          }
-          const response = yield* gmail
-            .send(
-              {
-                syncAccountId: request.route.syncAccountId,
-                userId: request.route.userId,
-                executorIntegration: request.route.executorIntegration,
-                executorConnectionName: request.route.executorConnectionName,
-              },
-              GmailSendMessageInput.make({
-                raw: gmailRawBase64Url(request.mail),
-                ...(request.route.threadId === null
-                  ? {}
-                  : { threadId: request.route.threadId }),
-              }),
-            )
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new MailTransportSendError({
-                    provider: 'gmail',
-                    operation: 'send',
-                    message: cause.message,
-                    code:
-                      cause._tag === 'GmailApiError'
-                        ? cause.reason.toUpperCase()
-                        : cause.reason.toUpperCase(),
-                    cause,
-                  }),
-              ),
-            )
-          return {
-            provider: 'gmail',
-            providerMessageId: ProviderObjectId.make(response.id),
-          }
-        }),
-      })
-    }),
-  )
+type GmailGatewayError = GmailOutboundGatewayError | GmailApiError
+
+/** Classifies only draft creation, which precedes any recipient-visible send. */
+const gmailDraftCreationFailureState = (
+  cause: GmailGatewayError,
+): 'definitive_failure' | 'unknown' => {
+  if (cause._tag === 'GmailOutboundGatewayError') {
+    return cause.reason === 'provider_failed' ? 'unknown' : 'definitive_failure'
+  }
+  if (cause.reason === 'unauthorized' || cause.reason === 'forbidden') {
+    return 'definitive_failure'
+  }
+  if (cause.reason === 'not_found') return 'definitive_failure'
+  if (
+    cause.reason === 'rejected' &&
+    cause.statusCode !== undefined &&
+    cause.statusCode >= 400 &&
+    cause.statusCode < 500 &&
+    cause.statusCode !== 408 &&
+    cause.statusCode !== 429
+  ) {
+    return 'definitive_failure'
+  }
+  return 'unknown'
+}
+
+/** Preserves whether a provider rejection is safe for product-level retry. */
+const gmailTransportError = (
+  operation: 'createDraft' | 'sendDraft' | 'reconcileDraft',
+  cause: GmailGatewayError,
+  deliveryState = operation === 'createDraft'
+    ? gmailDraftCreationFailureState(cause)
+    : 'unknown',
+): MailTransportSendError =>
+  new MailTransportSendError({
+    provider: 'gmail',
+    operation,
+    deliveryState,
+    message: cause.message,
+    code:
+      cause._tag === 'GmailApiError'
+        ? cause.reason.toUpperCase()
+        : cause.reason.toUpperCase(),
+    cause,
+  })
+
+/** Creates the stable provider draft in its own Workflow checkpoint. */
+export const stageGmailDraft = Effect.fn('GmailDelivery.stageDraft')(function* (
+  gmail: GmailOutboundGatewayService,
+  account: GmailOutboundAccount,
+  mail: OutboundMail,
+  threadId: ProviderObjectId | null,
+) {
+  const draft = yield* gmail
+    .createDraft(
+      account,
+      GmailCreateDraftInput.make({
+        message: {
+          raw: gmailRawBase64Url(mail),
+          ...(threadId === null ? {} : { threadId }),
+        },
+      }),
+    )
+    .pipe(Effect.mapError((cause) => gmailTransportError('createDraft', cause)))
+  return ProviderObjectId.make(draft.id)
+})
+
+/** Removes RFC brackets before using Gmail's documented rfc822msgid operator. */
+const messageIdSearchValue = (internetMessageId: string): string =>
+  internetMessageId.trim().replace(/^<+|>+$/g, '')
+
+/**
+ * Resolves an uncertain drafts.send without issuing a different send. Zero or
+ * multiple matches remain unknown: neither state proves a safe product retry.
+ */
+const reconcileGmailDraft = Effect.fn('GmailDelivery.reconcileDraft')(
+  function* (
+    gmail: GmailOutboundGatewayService,
+    account: GmailOutboundAccount,
+    internetMessageId: string,
+    originalCause: GmailGatewayError,
+  ) {
+    const matches = yield* gmail
+      .findSentMessages(account, messageIdSearchValue(internetMessageId))
+      .pipe(
+        Effect.mapError((cause) =>
+          gmailTransportError('reconcileDraft', cause, 'unknown'),
+        ),
+      )
+    const match = matches.length === 1 ? matches[0] : undefined
+    if (match !== undefined) {
+      return {
+        provider: 'gmail',
+        providerMessageId: ProviderObjectId.make(match.id),
+      }
+    }
+    return yield* gmailTransportError('sendDraft', originalCause, 'unknown')
+  },
+)
+
+/**
+ * Consumes one Gmail draft. Any ambiguous response is reconciled by the stable
+ * Message-ID; unresolved ambiguity fails the Workflow step without unlocking
+ * a second delivery attempt.
+ */
+export const sendStagedGmailDraft = Effect.fn('GmailDelivery.sendStagedDraft')(
+  function* (
+    gmail: GmailOutboundGatewayService,
+    account: GmailOutboundAccount,
+    providerSubmissionId: ProviderObjectId,
+    internetMessageId: string,
+  ) {
+    const outcome = yield* gmail
+      .sendDraft(
+        account,
+        GmailSendDraftInput.make({ id: providerSubmissionId }),
+      )
+      .pipe(Effect.result)
+    if (outcome._tag === 'Success') {
+      return {
+        provider: 'gmail',
+        providerMessageId: ProviderObjectId.make(outcome.success.id),
+      }
+    }
+    // A Workflow replay can follow an earlier accepted response that was lost.
+    // No later send error, including auth failure, proves that did not happen.
+    return yield* reconcileGmailDraft(
+      gmail,
+      account,
+      internetMessageId,
+      outcome.failure,
+    )
+  },
+)

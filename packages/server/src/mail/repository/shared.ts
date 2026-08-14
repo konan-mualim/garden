@@ -17,6 +17,7 @@ import { Effect, Schema } from 'effect'
 import {
   MailDraftRevisionConflictError,
   MailDraftSenderUnavailableError,
+  MailProviderStateMutationBusyError,
   MailRepositoryAccessDeniedError,
   MailRepositoryInvariantError,
   MailRepositoryNotFoundError,
@@ -172,6 +173,7 @@ export const transactionFailure = (
     cause instanceof MailRepositoryNotFoundError ||
     cause instanceof MailDraftRevisionConflictError ||
     cause instanceof MailDraftSenderUnavailableError ||
+    cause instanceof MailProviderStateMutationBusyError ||
     cause instanceof MailRepositoryInvariantError ||
     cause instanceof MailRepositoryPersistenceError
   ) {

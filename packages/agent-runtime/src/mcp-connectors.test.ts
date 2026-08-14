@@ -250,6 +250,7 @@ describe('RuntimeMcpController native installations', () => {
     let registeredServerName: string | undefined
     let registeredResource: { kind: string; slug?: string } | undefined
     let registeredConnectionNames: readonly string[] | undefined
+    let registeredWritableConnectionNames: readonly string[] | undefined
     const host: McpHost = {
       name: 'chat:thread-1',
       env: {
@@ -272,6 +273,8 @@ describe('RuntimeMcpController native installations', () => {
         registeredServerName = serverName
         registeredResource = props.session.resource
         registeredConnectionNames = props.session.toolkitConnectionNames
+        registeredWritableConnectionNames =
+          props.session.toolkitWritableConnectionNames
         return { state: 'connected' }
       },
       getExecutorMcpResource: () => ({
@@ -279,6 +282,7 @@ describe('RuntimeMcpController native installations', () => {
         slug: 'garden-mail-174e67d2-bcbc-420b-a1f5-289ee6681b8f',
       }),
       getExecutorToolkitConnectionNames: () => ['gmail_personal'],
+      getExecutorToolkitWritableConnectionNames: () => [],
       removeMcpServer: async () => undefined,
       resolveRuntimeIdentity: async () =>
         Result.ok({
@@ -314,6 +318,7 @@ describe('RuntimeMcpController native installations', () => {
           slug: 'garden-mail-174e67d2-bcbc-420b-a1f5-289ee6681b8f',
         },
         toolkitConnectionNames: ['gmail_personal'],
+        toolkitWritableConnectionNames: [],
         webOrigin: 'https://garden.test',
       }),
     )
@@ -322,6 +327,7 @@ describe('RuntimeMcpController native installations', () => {
       slug: 'garden-mail-174e67d2-bcbc-420b-a1f5-289ee6681b8f',
     })
     expect(registeredConnectionNames).toEqual(['gmail_personal'])
+    expect(registeredWritableConnectionNames).toEqual([])
 
     const aiTools = controller.wrapGetAITools(() => ({}))
     expect(
@@ -399,6 +405,7 @@ describe('RuntimeMcpController Executor session scope', () => {
       slug: 'garden-mail-runtime-1',
     },
     toolkitConnectionNames: ['gmail'],
+    toolkitWritableConnectionNames: ['gmail'],
     webOrigin: 'https://garden.test',
   }
 
@@ -431,6 +438,10 @@ describe('RuntimeMcpController Executor session scope', () => {
       ...desiredSession,
       toolkitConnectionNames: ['other'],
     }
+    const viewerOnlyConnection = {
+      ...desiredSession,
+      toolkitWritableConnectionNames: [],
+    }
 
     expect(await executorMcpServerNameForScope(sameScopeDifferentOrder)).toBe(
       await executorMcpServerNameForScope(canonicalOrder),
@@ -439,6 +450,9 @@ describe('RuntimeMcpController Executor session scope', () => {
       await executorMcpServerNameForScope(desiredSession),
     )
     expect(await executorMcpServerNameForScope(anotherConnection)).not.toBe(
+      await executorMcpServerNameForScope(desiredSession),
+    )
+    expect(await executorMcpServerNameForScope(viewerOnlyConnection)).not.toBe(
       await executorMcpServerNameForScope(desiredSession),
     )
   })
@@ -461,6 +475,18 @@ describe('RuntimeMcpController Executor session scope', () => {
         {
           server_url: 'rpc:executor',
           server_options: storedOptions(desiredSession),
+        },
+        desiredRegistration,
+      ),
+    ).toBe(false)
+    expect(
+      executorMcpSessionScopeMatches(
+        {
+          server_url: 'rpc:garden-mail-runtime-1',
+          server_options: storedOptions({
+            ...desiredSession,
+            toolkitWritableConnectionNames: [],
+          }),
         },
         desiredRegistration,
       ),
@@ -551,6 +577,8 @@ describe('RuntimeMcpController Executor session scope', () => {
       getExecutorMcpResource: () => desiredSession.resource,
       getExecutorToolkitConnectionNames: () =>
         desiredSession.toolkitConnectionNames,
+      getExecutorToolkitWritableConnectionNames: () =>
+        desiredSession.toolkitWritableConnectionNames,
       removeMcpServer: async (serverId) => {
         removedServerIds.push(serverId)
         executorRegistered = false
@@ -588,6 +616,7 @@ describe('RuntimeMcpController Executor session scope', () => {
         elicitationMode: 'model',
         resource: { kind: 'default' },
         toolkitConnectionNames: [],
+        toolkitWritableConnectionNames: [],
       },
     })
 

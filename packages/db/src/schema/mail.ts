@@ -111,6 +111,11 @@ export const mailDeliveryStatusValues = [
 ] as const
 export const mailConversationActorTypeValues = ['member', 'agent'] as const
 export const mailActionActorTypeValues = ['member', 'agent', 'system'] as const
+export const mailProviderStateMutationStatusValues = [
+  'pending',
+  'completed',
+  'failed',
+] as const
 
 /** Produces an escaped SQL literal list for enum-like check constraints. */
 function sqlValueList(values: readonly string[]) {
@@ -601,6 +606,107 @@ export const mailConversation = pgTable(
     check(
       'mail_conversation_thread_key_check',
       sql`length(btrim(${table.threadKey})) > 0`,
+    ),
+  ],
+)
+
+/**
+ * Durable intent for an idempotent provider label mutation. The row is written
+ * before Gmail is called and completed in the same transaction as the local
+ * actor-state projection, so a crash or database failure after provider
+ * success leaves replayable work instead of an untracked stale inbox.
+ */
+export const mailProviderStateMutation = pgTable(
+  'mail_provider_state_mutation',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => organization.id),
+    syncAccountId: uuid('sync_account_id')
+      .notNull()
+      .references(() => mailSyncAccount.id),
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => mailConversation.id),
+    memberId: uuid('member_id')
+      .notNull()
+      .references(() => member.id),
+    agentId: uuid('agent_id').references(() => agent.id),
+    idempotencyKey: text('idempotency_key').notNull(),
+    providerThreadId: text('provider_thread_id').notNull(),
+    addLabelIds: text('add_label_ids')
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    removeLabelIds: text('remove_label_ids')
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    readThroughMessageId: uuid('read_through_message_id').references(
+      () => mailMessage.id,
+    ),
+    status: text('status').notNull().default('pending'),
+    failureCode: text('failure_code'),
+    completedAt: timestamp('completed_at', {
+      mode: 'date',
+      withTimezone: true,
+    }),
+    createdAt: timestamp('created_at', {
+      mode: 'date',
+      withTimezone: true,
+    })
+      .notNull()
+      .default(sql`now()`),
+    updatedAt: timestamp('updated_at', {
+      mode: 'date',
+      withTimezone: true,
+    })
+      .notNull()
+      .default(sql`now()`),
+  },
+  (table) => [
+    unique('mail_provider_state_mutation_workspace_id_unique').on(
+      table.workspaceId,
+      table.id,
+    ),
+    uniqueIndex('mail_provider_state_mutation_idempotency_unique').on(
+      table.workspaceId,
+      table.idempotencyKey,
+    ),
+    index('mail_provider_state_mutation_pending_idx')
+      .on(table.workspaceId, table.memberId, table.createdAt)
+      .where(sql`${table.status} = 'pending'`),
+    uniqueIndex('mail_provider_state_mutation_active_unique')
+      .on(table.workspaceId, table.conversationId, table.memberId)
+      .where(sql`${table.status} = 'pending'`),
+    foreignKey({
+      name: 'mail_provider_state_mutation_workspace_account_fk',
+      columns: [table.workspaceId, table.syncAccountId],
+      foreignColumns: [mailSyncAccount.workspaceId, mailSyncAccount.id],
+    }),
+    foreignKey({
+      name: 'mail_provider_state_mutation_workspace_conversation_fk',
+      columns: [table.workspaceId, table.conversationId],
+      foreignColumns: [mailConversation.workspaceId, mailConversation.id],
+    }),
+    check(
+      'mail_provider_state_mutation_status_check',
+      sql`${table.status} in (${sqlValueList(mailProviderStateMutationStatusValues)})`,
+    ),
+    check(
+      'mail_provider_state_mutation_key_check',
+      sql`length(btrim(${table.idempotencyKey})) > 0 and length(btrim(${table.providerThreadId})) > 0`,
+    ),
+    check(
+      'mail_provider_state_mutation_labels_check',
+      sql`(${table.addLabelIds} <@ array['INBOX', 'UNREAD', 'STARRED']::text[]) and (${table.removeLabelIds} <@ array['INBOX', 'UNREAD', 'STARRED']::text[]) and not (${table.addLabelIds} && ${table.removeLabelIds}) and (cardinality(${table.addLabelIds}) + cardinality(${table.removeLabelIds}) > 0)`,
+    ),
+    check(
+      'mail_provider_state_mutation_completion_check',
+      sql`(${table.status} = 'pending' and ${table.completedAt} is null and ${table.failureCode} is null) or (${table.status} = 'completed' and ${table.completedAt} is not null and ${table.failureCode} is null) or (${table.status} = 'failed' and ${table.completedAt} is not null and ${table.failureCode} is not null)`,
     ),
   ],
 )
@@ -1414,6 +1520,7 @@ export const mailDeliveryAttempt = pgTable(
       .references(() => mailMessage.id),
     attemptNumber: integer('attempt_number').notNull(),
     provider: text('provider').notNull(),
+    providerSubmissionId: text('provider_submission_id'),
     providerAttemptId: text('provider_attempt_id'),
     status: text('status').notNull().default('queued'),
     failureCode: text('failure_code'),

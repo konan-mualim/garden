@@ -102,6 +102,7 @@ const toCloudflareSendError = (cause: unknown): MailTransportSendError => {
   return new MailTransportSendError({
     provider: CLOUDFLARE_MAIL_PROVIDER,
     operation: 'send',
+    deliveryState: 'definitive_failure',
     message:
       cause instanceof Error
         ? cause.message
@@ -130,6 +131,7 @@ export const cloudflareMailTransportLayer: Layer.Layer<
           return yield* new MailTransportSendError({
             provider: CLOUDFLARE_MAIL_PROVIDER,
             operation: 'route',
+            deliveryState: 'definitive_failure',
             code: 'PROVIDER_MISMATCH',
             message: 'Cloudflare transport cannot send this provider route.',
           })

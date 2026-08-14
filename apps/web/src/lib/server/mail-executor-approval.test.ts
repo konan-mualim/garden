@@ -7,7 +7,6 @@ import {
   PAUSED_APPROVAL_TIMEOUT_MS,
 } from '@executor-js/host-mcp/tool-server'
 import {
-  approvedGmailThreadState,
   approvedProviderMutationCompleted,
   resolveExecutorApprovalAgentId,
 } from './mail-executor-approval'
@@ -20,6 +19,8 @@ describe('mail Executor approval authority', () => {
         workspaceId: 'workspace-1',
         userId: 'user-1',
         agentId: 'agent-2',
+        connectionNames: ['gmail-personal'],
+        writableConnectionNames: ['gmail-personal'],
       }),
     }
 
@@ -28,7 +29,18 @@ describe('mail Executor approval authority', () => {
         resource,
         workspaceId: 'workspace-1',
         userId: 'user-1',
-        candidateAgentIds: ['agent-1', 'agent-2'],
+        candidates: [
+          {
+            agentId: 'agent-1',
+            connectionNames: ['gmail-personal'],
+            writableConnectionNames: ['gmail-personal'],
+          },
+          {
+            agentId: 'agent-2',
+            connectionNames: ['gmail-personal'],
+            writableConnectionNames: ['gmail-personal'],
+          },
+        ],
       }),
     ).resolves.toBe('agent-2')
   })
@@ -40,6 +52,8 @@ describe('mail Executor approval authority', () => {
         workspaceId: 'workspace-1',
         userId: 'user-1',
         agentId: 'agent-2',
+        connectionNames: ['gmail-personal'],
+        writableConnectionNames: ['gmail-personal'],
       }),
     }
 
@@ -48,7 +62,13 @@ describe('mail Executor approval authority', () => {
         resource: { kind: 'default' },
         workspaceId: 'workspace-1',
         userId: 'user-1',
-        candidateAgentIds: ['agent-2'],
+        candidates: [
+          {
+            agentId: 'agent-2',
+            connectionNames: ['gmail-personal'],
+            writableConnectionNames: ['gmail-personal'],
+          },
+        ],
       }),
     ).resolves.toBeNull()
     await expect(
@@ -56,7 +76,13 @@ describe('mail Executor approval authority', () => {
         resource,
         workspaceId: 'workspace-1',
         userId: 'another-user',
-        candidateAgentIds: ['agent-2'],
+        candidates: [
+          {
+            agentId: 'agent-2',
+            connectionNames: ['gmail-personal'],
+            writableConnectionNames: ['gmail-personal'],
+          },
+        ],
       }),
     ).resolves.toBeNull()
     await expect(
@@ -64,69 +90,33 @@ describe('mail Executor approval authority', () => {
         resource,
         workspaceId: 'workspace-1',
         userId: 'user-1',
-        candidateAgentIds: ['agent-1'],
+        candidates: [
+          {
+            agentId: 'agent-1',
+            connectionNames: ['gmail-personal'],
+            writableConnectionNames: ['gmail-personal'],
+          },
+        ],
+      }),
+    ).resolves.toBeNull()
+    await expect(
+      resolveExecutorApprovalAgentId({
+        resource,
+        workspaceId: 'workspace-1',
+        userId: 'user-1',
+        candidates: [
+          {
+            agentId: 'agent-2',
+            connectionNames: ['gmail-personal'],
+            writableConnectionNames: [],
+          },
+        ],
       }),
     ).resolves.toBeNull()
   })
 })
 
 describe('approved Gmail thread reconciliation', () => {
-  const current = {
-    lastReadMessageId: null,
-    readAt: null,
-    archivedAt: null,
-    mutedAt: '2026-08-12T12:00:00.000Z',
-    pinned: false,
-  }
-
-  it('combines read, archive, and star labels while preserving mute', () => {
-    expect(
-      approvedGmailThreadState({
-        mutation: {
-          threadId: 'thread-1',
-          addLabelIds: ['STARRED'],
-          removeLabelIds: ['UNREAD', 'INBOX'],
-        },
-        current,
-        latestMessageId: 'message-2',
-        now: '2026-08-13T10:00:00.000Z',
-      }),
-    ).toEqual({
-      lastReadMessageId: 'message-2',
-      readAt: '2026-08-13T10:00:00.000Z',
-      archivedAt: '2026-08-13T10:00:00.000Z',
-      mutedAt: '2026-08-12T12:00:00.000Z',
-      pinned: true,
-    })
-  })
-
-  it('projects unread, inbox, and unstar without touching unrelated state', () => {
-    expect(
-      approvedGmailThreadState({
-        mutation: {
-          threadId: 'thread-1',
-          addLabelIds: ['UNREAD', 'INBOX'],
-          removeLabelIds: ['STARRED'],
-        },
-        current: {
-          ...current,
-          lastReadMessageId: 'message-1',
-          readAt: '2026-08-12T11:00:00.000Z',
-          archivedAt: '2026-08-12T10:00:00.000Z',
-          pinned: true,
-        },
-        latestMessageId: 'message-2',
-        now: '2026-08-13T10:00:00.000Z',
-      }),
-    ).toEqual({
-      lastReadMessageId: null,
-      readAt: null,
-      archivedAt: null,
-      mutedAt: '2026-08-12T12:00:00.000Z',
-      pinned: false,
-    })
-  })
-
   it('reconciles only a completed successful provider outcome', () => {
     expect(
       approvedProviderMutationCompleted({

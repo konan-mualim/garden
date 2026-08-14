@@ -155,6 +155,7 @@ export type ExecutorMcpSessionScope = {
   readonly elicitationMode: 'model' | 'browser'
   readonly resource: ExecutorMcpResource
   readonly toolkitConnectionNames?: readonly string[]
+  readonly toolkitWritableConnectionNames?: readonly string[]
   readonly webOrigin?: string
 }
 
@@ -194,6 +195,9 @@ export const executorMcpServerNameForScope = async (
     ...session,
     toolkitConnectionNames: [
       ...new Set(session.toolkitConnectionNames ?? []),
+    ].sort(),
+    toolkitWritableConnectionNames: [
+      ...new Set(session.toolkitWritableConnectionNames ?? []),
     ].sort(),
   })
   const digest = await crypto.subtle.digest(
@@ -262,6 +266,9 @@ export const executorMcpSessionScopeMatches = (
   const normalizedDesiredConnections = normalizedConnections(
     desired.session.toolkitConnectionNames,
   )
+  const normalizedDesiredWritableConnections = normalizedConnections(
+    desired.session.toolkitWritableConnectionNames,
+  )
 
   return (
     bindingName === desired.bindingName &&
@@ -272,6 +279,9 @@ export const executorMcpSessionScopeMatches = (
       canonicalJsonString(desired.session.resource) &&
     canonicalJsonString(normalizedConnections(value.toolkitConnectionNames)) ===
       canonicalJsonString(normalizedDesiredConnections) &&
+    canonicalJsonString(
+      normalizedConnections(value.toolkitWritableConnectionNames),
+    ) === canonicalJsonString(normalizedDesiredWritableConnections) &&
     value.webOrigin === desired.session.webOrigin
   )
 }
@@ -332,6 +342,7 @@ export type McpHost = {
   }) => Promise<McpRegistration & { id?: string }>
   getExecutorMcpResource?: () => ExecutorMcpResource
   getExecutorToolkitConnectionNames?: () => readonly string[]
+  getExecutorToolkitWritableConnectionNames?: () => readonly string[]
   removeMcpServer: (connectorId: string) => Promise<void>
   githubHostedMcp?: {
     listTools: (
@@ -1388,12 +1399,17 @@ export class RuntimeMcpController {
     }
     const toolkitConnectionNames =
       this.host.getExecutorToolkitConnectionNames?.()
+    const toolkitWritableConnectionNames =
+      this.host.getExecutorToolkitWritableConnectionNames?.()
     const desiredSession = {
       organizationId: identityResult.value.workspaceId,
       userId: identityResult.value.userId,
       elicitationMode: resource.kind === 'toolkit' ? 'browser' : 'model',
       resource,
       ...(toolkitConnectionNames ? { toolkitConnectionNames } : {}),
+      ...(toolkitWritableConnectionNames
+        ? { toolkitWritableConnectionNames }
+        : {}),
       ...(this.host.env.BETTER_AUTH_URL
         ? { webOrigin: this.host.env.BETTER_AUTH_URL }
         : {}),

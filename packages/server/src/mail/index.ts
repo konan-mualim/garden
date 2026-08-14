@@ -107,6 +107,7 @@ export {
   MailRepository,
   MailRepositoryAccessDeniedError,
   MailDraftSenderUnavailableError,
+  MailProviderStateMutationBusyError,
   MailRepositoryInvariantError,
   MailRepositoryNotFoundError,
   MailRepositoryPersistenceError,
@@ -133,6 +134,7 @@ export {
   MailDelivery,
   MailDeliveryContentError,
   MailDeliveryResult,
+  MailDeliveryStaging,
   MailDeliverySubmission,
   mailDeliveryLayer,
 } from './delivery.ts'
@@ -162,6 +164,9 @@ export {
   GmailApiError,
   GmailApiOperation,
   GmailClient,
+  GmailCreateDraftInput,
+  GmailCreateDraftResponse,
+  GmailDraftMessageInput,
   GmailHistoryRecord,
   GmailHistoryType,
   GmailListHistoryInput,
@@ -173,10 +178,10 @@ export {
   GmailModifyThreadInput,
   GmailModifyThreadResponse,
   GmailMessageReference,
+  GmailMessageResponse,
   GmailProfile,
   GmailRawMessage,
-  GmailSendMessageInput,
-  GmailSendMessageResponse,
+  GmailSendDraftInput,
   makeGmailClient,
   makeGmailClientLayer,
 } from './gmail-client.ts'
@@ -186,12 +191,24 @@ export {
   type GmailConversationStateAction,
 } from './gmail-labels.ts'
 export {
+  GmailStateLabel,
+  GmailStateMutation,
+  beginGmailStateMutation,
+  completeGmailStateMutation,
+  failGmailStateMutation,
+  findGmailStateMutation,
+  listPendingGmailStateMutations,
+  projectGmailStateMutation,
+} from './provider-state-mutation.ts'
+export type { BeginGmailStateMutationInput } from './provider-state-mutation.ts'
+export {
   GmailOutboundAccount,
   GmailOutboundGateway,
   GmailOutboundGatewayError,
   gmailRawBase64Url,
   gmailRawMessage,
-  makeRoutedMailTransportLayer,
+  sendStagedGmailDraft,
+  stageGmailDraft,
 } from './gmail-transport.ts'
 export type { GmailOutboundGatewayService } from './gmail-transport.ts'
 export {

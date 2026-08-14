@@ -936,6 +936,16 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
           inReplyToMessageId: 'original@example.com',
           referenceMessageIds: ['original@example.com'],
         })
+        const providerSubmissionId = ProviderObjectId.make('gmail-draft-1')
+        const staging = {
+          workspaceId,
+          messageId: preparation.delivery.messageId,
+          attemptId: preparation.delivery.attemptId,
+          provider: preparation.delivery.provider,
+          providerSubmissionId,
+        }
+        yield* repository.recordDeliveryStaging(staging)
+        yield* repository.recordDeliveryStaging(staging)
         const storedMessage = yield* Effect.tryPromise(() =>
           testDb.db
             .select()
@@ -946,6 +956,17 @@ describe('MailRepository Gmail sync ledger (integration)', () => {
           senderAddressId: null,
           senderSyncAccountId: account.id,
           senderAddress: 'kixeyems0@gmail.com',
+        })
+        const storedAttempts = yield* Effect.tryPromise(() =>
+          testDb.db
+            .select()
+            .from(tables.mailDeliveryAttempt)
+            .where(eq(tables.mailDeliveryAttempt.messageId, draft.id)),
+        )
+        expect(storedAttempts[0]).toMatchObject({
+          status: 'queued',
+          providerSubmissionId,
+          providerAttemptId: null,
         })
       }).pipe(Effect.provide(makeMailRepositoryLayer(testDb.db))),
   )

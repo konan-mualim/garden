@@ -1,24 +1,38 @@
-import { and, eq, inArray, ne } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { Effect, Schema } from 'effect'
 import type { ResumeResponse } from '@executor-js/execution/core'
 import { mcpExecutionOwnerDirectoryFromNamespace } from '@executor-js/cloudflare/mcp/execution-owner-directory'
 import { mcpSessionStub } from '@executor-js/cloudflare/mcp/session-stub'
 import {
+  AgentId,
   ConversationId,
   gardenMailExecutorToolkitSlug,
-  UpdateConversationStateInput,
-  UtcTimestamp,
+  intersectMailExecutorAccess,
+  mailExecutorConnectionAuthority,
+  MailboxAccessLevel,
+  MailSyncAccountId,
   WorkspaceId,
 } from '@garden/core/mail'
 import * as schema from '@garden/db/schema'
-import { MailRepository, makeMailRepositoryLayer } from '@garden/server/mail'
+import {
+  beginGmailStateMutation,
+  completeGmailStateMutation,
+  failGmailStateMutation,
+  findGmailStateMutation,
+  GmailStateLabel,
+  MailRepository,
+  makeMailRepositoryLayer,
+} from '@garden/server/mail'
 import type { AppRequestContext } from './context'
 import { requireMailMemberAuthority } from './mail-authority'
+import {
+  reconcileGmailStateMutation,
+  reconcilePendingGmailStateMutations,
+} from './gmail-state-reconciliation'
 import {
   gardenMailApprovalTarget,
   gardenMailThreadMutation,
   MAIL_EXECUTOR_ACTIVE_SYNC_STATUSES,
-  type GardenMailThreadMutation,
 } from './executor-engine/mail-toolkit'
 
 export const MailExecutorApprovalInput = Schema.Struct({
@@ -62,49 +76,6 @@ const pausedProviderArgs = (structured: Record<string, unknown>): unknown => {
     : undefined
 }
 
-/** Applies one validated Gmail label mutation to the member-owned projection. */
-export const approvedGmailThreadState = (input: {
-  readonly mutation: GardenMailThreadMutation
-  readonly current: {
-    readonly lastReadMessageId: string | null
-    readonly readAt: string | null
-    readonly archivedAt: string | null
-    readonly mutedAt: string | null
-    readonly pinned: boolean
-  } | null
-  readonly latestMessageId: string | null
-  readonly now: string
-}) => {
-  const added = new Set(input.mutation.addLabelIds)
-  const removed = new Set(input.mutation.removeLabelIds)
-  const read = removed.has('UNREAD') ? true : added.has('UNREAD') ? false : null
-  return {
-    lastReadMessageId:
-      read === true
-        ? input.latestMessageId
-        : read === false
-          ? null
-          : (input.current?.lastReadMessageId ?? null),
-    readAt:
-      read === true
-        ? input.now
-        : read === false
-          ? null
-          : (input.current?.readAt ?? null),
-    archivedAt: removed.has('INBOX')
-      ? input.now
-      : added.has('INBOX')
-        ? null
-        : (input.current?.archivedAt ?? null),
-    mutedAt: input.current?.mutedAt ?? null,
-    pinned: added.has('STARRED')
-      ? true
-      : removed.has('STARRED')
-        ? false
-        : (input.current?.pinned ?? false),
-  }
-}
-
 /** True only after the exact approved provider invocation succeeded. */
 export const approvedProviderMutationCompleted = (input: {
   readonly status: string
@@ -126,16 +97,22 @@ export const resolveExecutorApprovalAgentId = async (input: {
   readonly resource: { readonly kind: string; readonly slug?: string }
   readonly workspaceId: string
   readonly userId: string
-  readonly candidateAgentIds: readonly string[]
+  readonly candidates: ReadonlyArray<{
+    readonly agentId: string
+    readonly connectionNames: readonly string[]
+    readonly writableConnectionNames: readonly string[]
+  }>
 }): Promise<string | null> => {
   if (input.resource.kind !== 'toolkit' || !input.resource.slug) return null
   const candidates = await Promise.all(
-    [...new Set(input.candidateAgentIds)].map(async (agentId) => ({
-      agentId,
+    input.candidates.map(async (candidate) => ({
+      agentId: candidate.agentId,
       toolkitSlug: await gardenMailExecutorToolkitSlug({
         workspaceId: input.workspaceId,
         userId: input.userId,
-        agentId,
+        agentId: candidate.agentId,
+        connectionNames: candidate.connectionNames,
+        writableConnectionNames: candidate.writableConnectionNames,
       }),
     })),
   )
@@ -207,6 +184,7 @@ export const resolveMailExecutorApproval = Effect.fn(
     context.env.EXECUTOR_MCP_SESSION,
     owner.owner.sessionId,
   )
+  const mutationKey = `executor:${input.executionId}`
   const paused = yield* Effect.tryPromise({
     try: () =>
       session.getPausedExecutionForApproval(input.executionId, identity),
@@ -217,7 +195,45 @@ export const resolveMailExecutorApproval = Effect.fn(
         cause,
       }),
   })
-  if (paused.status !== 'ok') return { status: 'expired' }
+  if (paused.status !== 'ok') {
+    const retained = yield* findGmailStateMutation(authority.db, {
+      workspaceId: input.workspaceId,
+      idempotencyKey: mutationKey,
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new MailExecutorApprovalError({
+            operation: 'findRetainedMutation',
+            message: 'Mail action approval is not available.',
+            cause,
+          }),
+      ),
+    )
+    if (
+      retained === null ||
+      input.action !== 'accept' ||
+      authority.actor._tag !== 'Member' ||
+      retained.memberId !== authority.actor.memberId
+    ) {
+      return { status: 'expired' }
+    }
+    yield* reconcileGmailStateMutation({
+      db: authority.db,
+      userId: authority.userId,
+      mutation: retained,
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new MailExecutorApprovalError({
+            operation: 'replayRetainedMutation',
+            message:
+              'Gmail changed, but Garden could not refresh the inbox yet.',
+            cause,
+          }),
+      ),
+    )
+    return { status: 'approved' }
+  }
   const target = gardenMailApprovalTarget(
     pausedProviderAddress(paused.structured),
   )
@@ -272,48 +288,105 @@ export const resolveMailExecutorApproval = Effect.fn(
         )
         .limit(1)
       if (conversation === undefined) return null
-      const [memberAccess, agentAccess] = await Promise.all([
-        authority.db
-          .select({ mailboxId: schema.mailMailboxAccess.mailboxId })
-          .from(schema.mailMailboxAccess)
-          .where(
-            and(
-              eq(schema.mailMailboxAccess.workspaceId, input.workspaceId),
-              eq(schema.mailMailboxAccess.mailboxId, account.mailboxId),
-              eq(schema.mailMailboxAccess.actorType, 'member'),
-              eq(schema.mailMailboxAccess.memberId, authority.actor.memberId),
-              ne(schema.mailMailboxAccess.accessLevel, 'viewer'),
+      const [memberAccessRows, agentAccessRows, syncAccounts] =
+        await Promise.all([
+          authority.db
+            .select({
+              mailboxId: schema.mailMailboxAccess.mailboxId,
+              accessLevel: schema.mailMailboxAccess.accessLevel,
+            })
+            .from(schema.mailMailboxAccess)
+            .where(
+              and(
+                eq(schema.mailMailboxAccess.workspaceId, input.workspaceId),
+                eq(schema.mailMailboxAccess.actorType, 'member'),
+                eq(schema.mailMailboxAccess.memberId, authority.actor.memberId),
+              ),
             ),
-          )
-          .limit(1),
-        authority.db
-          .select({ agentId: schema.mailMailboxAccess.agentId })
-          .from(schema.mailMailboxAccess)
-          .innerJoin(
-            schema.agent,
-            eq(schema.agent.id, schema.mailMailboxAccess.agentId),
-          )
-          .where(
-            and(
-              eq(schema.mailMailboxAccess.workspaceId, input.workspaceId),
-              eq(schema.mailMailboxAccess.mailboxId, account.mailboxId),
-              eq(schema.mailMailboxAccess.actorType, 'agent'),
-              ne(schema.mailMailboxAccess.accessLevel, 'viewer'),
-              eq(schema.agent.workspaceId, input.workspaceId),
-              eq(schema.agent.status, 'active'),
+          authority.db
+            .select({
+              agentId: schema.mailMailboxAccess.agentId,
+              mailboxId: schema.mailMailboxAccess.mailboxId,
+              accessLevel: schema.mailMailboxAccess.accessLevel,
+            })
+            .from(schema.mailMailboxAccess)
+            .innerJoin(
+              schema.agent,
+              eq(schema.agent.id, schema.mailMailboxAccess.agentId),
+            )
+            .where(
+              and(
+                eq(schema.mailMailboxAccess.workspaceId, input.workspaceId),
+                eq(schema.mailMailboxAccess.actorType, 'agent'),
+                eq(schema.agent.workspaceId, input.workspaceId),
+                eq(schema.agent.status, 'active'),
+              ),
             ),
+          authority.db
+            .select({
+              mailboxId: schema.mailSyncAccount.mailboxId,
+              connectionName: schema.mailSyncAccount.executorConnectionName,
+            })
+            .from(schema.mailSyncAccount)
+            .where(
+              and(
+                eq(schema.mailSyncAccount.workspaceId, input.workspaceId),
+                eq(schema.mailSyncAccount.userId, authority.userId),
+                eq(schema.mailSyncAccount.provider, 'gmail'),
+                eq(schema.mailSyncAccount.executorIntegration, 'google_gmail'),
+                inArray(
+                  schema.mailSyncAccount.status,
+                  MAIL_EXECUTOR_ACTIVE_SYNC_STATUSES,
+                ),
+              ),
+            ),
+        ])
+      const decodeAccess = (access: {
+        readonly mailboxId: string
+        readonly accessLevel: unknown
+      }) => ({
+        mailboxId: access.mailboxId,
+        accessLevel: Schema.decodeUnknownSync(MailboxAccessLevel)(
+          access.accessLevel,
+        ),
+      })
+      const memberAccess = memberAccessRows.map(decodeAccess)
+      const targetMemberAccess = memberAccess.find(
+        (access) => access.mailboxId === account.mailboxId,
+      )
+      if (!targetMemberAccess || targetMemberAccess.accessLevel === 'viewer') {
+        return null
+      }
+      const candidateAgentIds = [
+        ...new Set(
+          agentAccessRows.flatMap((access) =>
+            access.mailboxId === account.mailboxId &&
+            access.accessLevel !== 'viewer' &&
+            access.agentId !== null
+              ? [access.agentId]
+              : [],
           ),
-      ])
-      if (!memberAccess[0]) return null
+        ),
+      ]
+      const candidates = candidateAgentIds.map((agentId) => {
+        const effectiveAccess = intersectMailExecutorAccess(
+          memberAccess,
+          agentAccessRows.flatMap((access) =>
+            access.agentId === agentId ? [decodeAccess(access)] : [],
+          ),
+        )
+        return {
+          agentId,
+          ...mailExecutorConnectionAuthority(effectiveAccess, syncAccounts),
+        }
+      })
       const agentId = await resolveExecutorApprovalAgentId({
         resource: paused.resource,
         workspaceId: input.workspaceId,
         userId: authority.userId,
-        candidateAgentIds: agentAccess.flatMap((access) =>
-          access.agentId === null ? [] : [access.agentId],
-        ),
+        candidates,
       })
-      return agentId === null ? null : { conversation }
+      return agentId === null ? null : { account, agentId, conversation }
     },
     catch: (cause) =>
       new MailExecutorApprovalError({
@@ -328,6 +401,65 @@ export const resolveMailExecutorApproval = Effect.fn(
       message: 'This mail action is no longer authorized.',
     })
   }
+
+  const retainedMutation =
+    input.action === 'accept'
+      ? yield* Effect.gen(function* () {
+          if (authority.actor._tag !== 'Member') {
+            return yield* new MailExecutorApprovalError({
+              operation: 'authorizeMutationActor',
+              message: 'Only workspace members can approve inbox changes.',
+            })
+          }
+          const repository = yield* MailRepository
+          const conversationId = yield* Schema.decodeUnknownEffect(
+            ConversationId,
+          )(scope.conversation.id)
+          yield* reconcilePendingGmailStateMutations({
+            db: authority.db,
+            workspaceId: input.workspaceId,
+            memberId: authority.actor.memberId,
+            conversationId,
+            userId: authority.userId,
+          })
+          const detail = yield* repository.getConversation({
+            workspaceId: input.workspaceId,
+            actor: authority.actor,
+            conversationId,
+          })
+          const addLabelIds = yield* Schema.decodeUnknownEffect(
+            Schema.Array(GmailStateLabel),
+          )([...mutation.addLabelIds])
+          const removeLabelIds = yield* Schema.decodeUnknownEffect(
+            Schema.Array(GmailStateLabel),
+          )([...mutation.removeLabelIds])
+          return yield* beginGmailStateMutation(authority.db, {
+            workspaceId: input.workspaceId,
+            syncAccountId: yield* Schema.decodeUnknownEffect(MailSyncAccountId)(
+              scope.account.id,
+            ),
+            conversationId,
+            memberId: authority.actor.memberId,
+            agentId: yield* Schema.decodeUnknownEffect(AgentId)(scope.agentId),
+            idempotencyKey: mutationKey,
+            providerThreadId: mutation.threadId,
+            addLabelIds,
+            removeLabelIds,
+            readThroughMessageId: detail.messages.at(-1)?.id ?? null,
+          })
+        }).pipe(
+          Effect.provide(makeMailRepositoryLayer(authority.db)),
+          Effect.mapError((cause) =>
+            cause instanceof MailExecutorApprovalError
+              ? cause
+              : new MailExecutorApprovalError({
+                  operation: 'retainApprovedMutation',
+                  message: 'Mail action approval could not be recorded.',
+                  cause,
+                }),
+          ),
+        )
+      : null
 
   const response: ResumeResponse = { action: input.action }
   const resumed = yield* Effect.tryPromise({
@@ -345,6 +477,22 @@ export const resolveMailExecutorApproval = Effect.fn(
     resumed.structured?.status === 'denied' ||
     resumed.structured?.status === 'canceled'
   ) {
+    if (retainedMutation !== null) {
+      yield* failGmailStateMutation(authority.db, {
+        workspaceId: input.workspaceId,
+        mutationId: retainedMutation.id,
+        failureCode: `executor_${resumed.structured.status}`,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new MailExecutorApprovalError({
+              operation: 'closeRejectedMutation',
+              message: 'Garden could not close the rejected mail action.',
+              cause,
+            }),
+        ),
+      )
+    }
     return { status: 'declined' }
   }
   if (!approvedProviderMutationCompleted(resumed)) {
@@ -353,42 +501,21 @@ export const resolveMailExecutorApproval = Effect.fn(
       message: 'Gmail could not complete the approved mail action.',
     })
   }
-
-  yield* Effect.gen(function* () {
-    const repository = yield* MailRepository
-    const conversationId = yield* Schema.decodeUnknownEffect(ConversationId)(
-      scope.conversation.id,
+  if (retainedMutation !== null) {
+    yield* completeGmailStateMutation(authority.db, {
+      workspaceId: input.workspaceId,
+      mutationId: retainedMutation.id,
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new MailExecutorApprovalError({
+            operation: 'reconcileCanonicalState',
+            message:
+              'Gmail changed, but Garden retained the action for reconciliation.',
+            cause,
+          }),
+      ),
     )
-    const detail = yield* repository.getConversation({
-      workspaceId: input.workspaceId,
-      actor: authority.actor,
-      conversationId,
-    })
-    const now = UtcTimestamp.make(new Date().toISOString())
-    const next = yield* Schema.decodeUnknownEffect(
-      UpdateConversationStateInput,
-    )({
-      workspaceId: input.workspaceId,
-      conversationId,
-      actor: authority.actor,
-      ...approvedGmailThreadState({
-        mutation,
-        current: detail.conversation.state,
-        latestMessageId: detail.messages.at(-1)?.id ?? null,
-        now,
-      }),
-    })
-    yield* repository.updateConversationState(next)
-  }).pipe(
-    Effect.provide(makeMailRepositoryLayer(authority.db)),
-    Effect.mapError(
-      (cause) =>
-        new MailExecutorApprovalError({
-          operation: 'reconcileCanonicalState',
-          message: 'Gmail changed, but Garden could not refresh the inbox.',
-          cause,
-        }),
-    ),
-  )
+  }
   return { status: 'approved' }
 })

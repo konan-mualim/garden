@@ -24,6 +24,7 @@ import { eq } from 'drizzle-orm'
 import { Effect, Layer } from 'effect'
 import { sha256 } from './content-addressing.ts'
 import { MailDelivery, mailDeliveryLayer } from './delivery.ts'
+import { GmailOutboundGateway } from './gmail-transport.ts'
 import { MailObjectStore, testMailObjectStoreLayer } from './object-store.ts'
 import { MailRepository, makeMailRepositoryLayer } from './repository.ts'
 import {
@@ -102,10 +103,20 @@ const seedDeliveryFixture = async (testDb: TestDb): Promise<void> => {
 
 /** Builds one memoized dependency graph so test controls inspect the live services. */
 const deliveryTestLayer = (testDb: TestDb) => {
+  const unusedGmailGateway = Layer.succeed(
+    GmailOutboundGateway,
+    GmailOutboundGateway.of({
+      createDraft: () => Effect.die('Gmail staging was not expected.'),
+      sendDraft: () => Effect.die('Gmail submission was not expected.'),
+      findSentMessages: () =>
+        Effect.die('Gmail reconciliation was not expected.'),
+    }),
+  )
   const dependencies = Layer.mergeAll(
     makeMailRepositoryLayer(testDb.db),
     testMailObjectStoreLayer,
     testMailTransportLayer,
+    unusedGmailGateway,
   )
   return Layer.mergeAll(
     dependencies,
@@ -374,6 +385,7 @@ describe('MailDelivery (Postgres integration)', () => {
           new MailTransportSendError({
             provider: 'test',
             operation: 'send',
+            deliveryState: 'definitive_failure',
             message: 'Temporary provider rejection.',
             code: 'TEMPORARY',
           }),
@@ -467,7 +479,12 @@ describe('MailDelivery (Postgres integration)', () => {
         expect(inFlight._tag).toBe('InFlight')
         expect(yield* transport.sentMessages()).toHaveLength(0)
 
-        const submission = yield* delivery.submitPrepared(prepared.delivery)
+        const staging = yield* delivery.stagePrepared(prepared.delivery)
+        yield* delivery.recordStaging(prepared.delivery, staging)
+        const submission = yield* delivery.submitPrepared(
+          prepared.delivery,
+          staging,
+        )
         expect(submission._tag).toBe('Accepted')
         expect(yield* transport.sentMessages()).toHaveLength(1)
         const sent = yield* delivery.completePrepared(

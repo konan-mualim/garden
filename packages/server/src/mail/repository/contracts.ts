@@ -444,6 +444,18 @@ export interface CompleteDraftDeliveryInput extends Schema.Schema.Type<
   typeof CompleteDraftDeliveryInput
 > {}
 
+/** Provider-owned one-shot token persisted before irreversible submission. */
+export const RecordDeliveryStagingInput = Schema.Struct({
+  workspaceId: WorkspaceId,
+  messageId: MessageId,
+  attemptId: DeliveryAttemptId,
+  provider: ProviderKey,
+  providerSubmissionId: ProviderObjectId,
+})
+export interface RecordDeliveryStagingInput extends Schema.Schema.Type<
+  typeof RecordDeliveryStagingInput
+> {}
+
 export const FailDraftDeliveryInput = Schema.Struct({
   workspaceId: WorkspaceId,
   draftId: DraftId,
@@ -498,6 +510,18 @@ export class MailRepositoryInvariantError extends Schema.TaggedErrorClass<MailRe
   },
 ) {}
 
+/** Another provider mutation must settle before this actor can enqueue one. */
+export class MailProviderStateMutationBusyError extends Schema.TaggedErrorClass<MailProviderStateMutationBusyError>()(
+  'MailProviderStateMutationBusyError',
+  {
+    workspaceId: WorkspaceId,
+    conversationId: ConversationId,
+    pendingMutationId: Schema.String,
+    operation: Schema.String,
+    message: Schema.String,
+  },
+) {}
+
 /** An authorized mailbox has no active outbound identity. */
 export class MailDraftSenderUnavailableError extends Schema.TaggedErrorClass<MailDraftSenderUnavailableError>()(
   'MailDraftSenderUnavailableError',
@@ -523,6 +547,7 @@ export type MailRepositoryError =
   | MailRepositoryNotFoundError
   | MailDraftRevisionConflictError
   | MailDraftSenderUnavailableError
+  | MailProviderStateMutationBusyError
   | MailRepositoryInvariantError
   | MailRepositoryPersistenceError
 
@@ -605,6 +630,9 @@ export interface MailRepositoryService {
   readonly prepareDraftDelivery: (
     input: PrepareDraftDeliveryInput,
   ) => Effect.Effect<DeliveryPreparation, MailRepositoryError>
+  readonly recordDeliveryStaging: (
+    input: RecordDeliveryStagingInput,
+  ) => Effect.Effect<void, MailRepositoryError>
   readonly completeDraftDelivery: (
     input: CompleteDraftDeliveryInput,
   ) => Effect.Effect<void, MailRepositoryError>

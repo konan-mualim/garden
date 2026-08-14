@@ -12,6 +12,7 @@ export class MailTransportSendError extends Schema.TaggedErrorClass<MailTranspor
     provider: Schema.NonEmptyString,
     operation: Schema.String,
     message: Schema.String,
+    deliveryState: Schema.Literals(['definitive_failure', 'unknown']),
     code: Schema.optionalKey(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },

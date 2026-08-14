@@ -6,8 +6,9 @@ import {
   GmailOutboundGatewayError,
   MailDelivery,
   MailDeliveryResult,
+  MailDeliveryStaging,
   mailDeliveryLayer,
-  makeRoutedMailTransportLayer,
+  makeCloudflareMailTransportLayer,
   makeMailRepositoryLayer,
   makeR2MailObjectStoreLayer,
   type MailDeliverySubmission,
@@ -49,21 +50,21 @@ const runMailDeliveryStep = <A>(
         const gmailGateway = Layer.succeed(
           GmailOutboundGateway,
           GmailOutboundGateway.of({
-            send: (account, input) =>
+            createDraft: (account, input) =>
               executorProgram(
                 { tenant: workspaceId, subject: account.userId },
                 (executor) =>
                   withExecutorGmailClient(
                     executor.gmailMailImport,
                     gmailPersonalConnectionRef(account.executorConnectionName),
-                    (gmail) => gmail.sendMessage(input),
+                    (gmail) => gmail.createDraft(input),
                   ),
               ).pipe(
                 Effect.mapError((cause) =>
                   cause._tag === 'GmailApiError'
                     ? cause
                     : new GmailOutboundGatewayError({
-                        operation: 'send',
+                        operation: 'createDraft',
                         reason:
                           cause._tag === 'GmailCredentialBridgeError'
                             ? cause.reason === 'credential_unavailable'
@@ -76,14 +77,76 @@ const runMailDeliveryStep = <A>(
                       }),
                 ),
               ),
+            sendDraft: (account, input) =>
+              executorProgram(
+                { tenant: workspaceId, subject: account.userId },
+                (executor) =>
+                  withExecutorGmailClient(
+                    executor.gmailMailImport,
+                    gmailPersonalConnectionRef(account.executorConnectionName),
+                    (gmail) => gmail.sendDraft(input),
+                  ),
+              ).pipe(
+                Effect.mapError((cause) =>
+                  cause._tag === 'GmailApiError'
+                    ? cause
+                    : new GmailOutboundGatewayError({
+                        operation: 'sendDraft',
+                        reason:
+                          cause._tag === 'GmailCredentialBridgeError'
+                            ? cause.reason === 'credential_unavailable'
+                              ? 'credential_unavailable'
+                              : 'credential_resolution_failed'
+                            : 'credential_resolution_failed',
+                        message:
+                          'Garden could not use the connected Gmail account.',
+                        cause,
+                      }),
+                ),
+              ),
+            findSentMessages: (account, internetMessageId) =>
+              executorProgram(
+                { tenant: workspaceId, subject: account.userId },
+                (executor) =>
+                  withExecutorGmailClient(
+                    executor.gmailMailImport,
+                    gmailPersonalConnectionRef(account.executorConnectionName),
+                    (gmail) =>
+                      gmail
+                        .listMessages({
+                          maxResults: 2,
+                          query: `in:sent rfc822msgid:${internetMessageId}`,
+                          labelIds: ['SENT'],
+                        })
+                        .pipe(
+                          Effect.map((response) => response.messages ?? []),
+                        ),
+                  ),
+              ).pipe(
+                Effect.mapError((cause) =>
+                  cause._tag === 'GmailApiError'
+                    ? cause
+                    : new GmailOutboundGatewayError({
+                        operation: 'findSentMessages',
+                        reason:
+                          cause._tag === 'GmailCredentialBridgeError'
+                            ? cause.reason === 'credential_unavailable'
+                              ? 'credential_unavailable'
+                              : 'credential_resolution_failed'
+                            : 'credential_resolution_failed',
+                        message:
+                          'Garden could not reconcile the connected Gmail account.',
+                        cause,
+                      }),
+                ),
+              ),
           }),
         )
         const dependencies = Layer.mergeAll(
           makeMailRepositoryLayer(db),
           makeR2MailObjectStoreLayer(env.FILES),
-          makeRoutedMailTransportLayer(env.EMAIL).pipe(
-            Layer.provide(gmailGateway),
-          ),
+          makeCloudflareMailTransportLayer(env.EMAIL),
+          gmailGateway,
         )
         const application = mailDeliveryLayer.pipe(Layer.provide(dependencies))
         return program.pipe(
@@ -96,9 +159,9 @@ const runMailDeliveryStep = <A>(
 }
 
 /**
- * Durable outbound mail executor. `submit` is the only provider side effect;
- * Cloudflare persists its serializable result before `complete` can retry, so a
- * Postgres failure after acceptance cannot invoke Email Service a second time.
+ * Durable outbound mail executor. Gmail first checkpoints an immutable provider
+ * draft id, then every retry consumes that same one-shot id. Provider acceptance
+ * is checkpointed before the independently retriable Postgres completion write.
  */
 export class MailDeliveryWorkflow extends WorkflowEntrypoint<
   AppEnv,
@@ -132,12 +195,32 @@ export class MailDeliveryWorkflow extends WorkflowEntrypoint<
     }
 
     const prepared: PreparedDelivery = preparation.delivery
+    const staging: MailDeliveryStaging = await step.do('stage', () =>
+      runMailDeliveryStep(
+        this.env,
+        event.payload.workspaceId,
+        Effect.flatMap(MailDelivery, (delivery) =>
+          delivery.stagePrepared(prepared),
+        ),
+      ),
+    )
+    if (staging._tag !== 'Failed') {
+      await step.do('record-stage', () =>
+        runMailDeliveryStep(
+          this.env,
+          event.payload.workspaceId,
+          Effect.flatMap(MailDelivery, (delivery) =>
+            delivery.recordStaging(prepared, staging),
+          ),
+        ),
+      )
+    }
     const submission: MailDeliverySubmission = await step.do('submit', () =>
       runMailDeliveryStep(
         this.env,
         event.payload.workspaceId,
         Effect.flatMap(MailDelivery, (delivery) =>
-          delivery.submitPrepared(prepared),
+          delivery.submitPrepared(prepared, staging),
         ),
       ),
     )

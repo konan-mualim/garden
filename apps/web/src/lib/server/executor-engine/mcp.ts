@@ -53,6 +53,7 @@ import {
 
 type GardenMailSessionMeta = SessionMeta & {
   readonly toolkitConnectionNames?: readonly string[]
+  readonly toolkitWritableConnectionNames?: readonly string[]
 }
 
 type ExecutorMcpEnv = Env & {
@@ -105,10 +106,12 @@ interface GardenSessionDb {
 }
 
 /**
- * Materializes an isolated toolkit for one hidden Inbox facet. Exact Gmail
- * connections come from Garden's member∩agent mailbox authorization; reads run
- * through Executor and provider mutations require approval. Source consulted:
- * vendored `plugin-toolkits/src/server.ts` and SDK `policies.ts`.
+ * Materializes one immutable toolkit for one exact Inbox authority. The slug
+ * hashes canonical member∩agent read/write Gmail scope, so an existing toolkit
+ * must already equal the requested policy instead of being edited in place.
+ * `listPolicies` is trusted as canonical binary position order per vendored
+ * `plugin-toolkits/src/server.ts`; this avoids locale sorting and recurring
+ * remove/recreate windows that could briefly widen or break authorization.
  */
 const ensureGardenMailExecutorToolkit = Effect.fn(
   'GardenMailExecutorToolkit.ensure',
@@ -116,83 +119,87 @@ const ensureGardenMailExecutorToolkit = Effect.fn(
   executor: GardenExecutor,
   toolkitSlug: string,
   connectionNames: readonly string[],
+  writableConnectionNames: readonly string[],
 ) {
+  const canonicalConnectionNames = [...new Set(connectionNames)].sort()
+  const canonicalWritableConnectionNames = [
+    ...new Set(writableConnectionNames),
+  ].sort()
   if (
     !isGardenMailExecutorToolkit(toolkitSlug) ||
-    connectionNames.length === 0 ||
-    connectionNames.some((name) => !isGardenMailExecutorConnectionName(name))
+    canonicalConnectionNames.length === 0 ||
+    canonicalConnectionNames.some(
+      (name) => !isGardenMailExecutorConnectionName(name),
+    ) ||
+    canonicalWritableConnectionNames.some(
+      (name) =>
+        !isGardenMailExecutorConnectionName(name) ||
+        !canonicalConnectionNames.includes(name),
+    )
   ) {
     return yield* Effect.fail(new Error('Invalid Garden Mail toolkit scope'))
   }
   const existingToolkits = yield* executor.toolkits.list()
+  const existingToolkit = existingToolkits.find(
+    (candidate) => candidate.slug === toolkitSlug,
+  )
   const toolkit =
-    existingToolkits.find((candidate) => candidate.slug === toolkitSlug) ??
+    existingToolkit ??
     (yield* executor.toolkits.create({
       owner: 'user',
       name: 'Garden Mail',
       slug: toolkitSlug,
     }))
 
-  const connectionPatterns = connectionNames.map(
+  const connectionPatterns = canonicalConnectionNames.map(
     gardenMailExecutorConnectionPattern,
   )
 
-  const existingConnections = yield* executor.toolkits.listConnections(
-    toolkit.id,
+  const requiredOrder = gardenMailExecutorPolicyRules(
+    canonicalConnectionNames,
+    canonicalWritableConnectionNames,
   )
-  yield* Effect.forEach(
-    existingConnections.filter(
-      (connection) => !connectionPatterns.includes(connection.pattern),
-    ),
-    (connection) =>
-      executor.toolkits.removeConnection(toolkit.id, connection.id),
-    { discard: true },
-  )
-  yield* Effect.forEach(
-    connectionPatterns.filter(
-      (pattern) =>
-        !existingConnections.some(
-          (connection) => connection.pattern === pattern,
-        ),
-    ),
-    (pattern) => executor.toolkits.createConnection(toolkit.id, { pattern }),
-    { discard: true },
-  )
-
-  // `createPolicy` prepends, so create the inverse of Executor's canonical
-  // first-match resolution order.
-  const requiredPolicies = [
-    ...gardenMailExecutorPolicyRules(connectionNames),
-  ].reverse()
-  const existingPolicies = yield* executor.toolkits.listPolicies(toolkit.id)
-  const currentOrder = [...existingPolicies]
-    .sort((left, right) => left.position.localeCompare(right.position))
-    .map(({ pattern, action }) => ({ pattern, action }))
-  // Toolkit policy resolution is first-match by ascending fractional position.
-  // `createPolicy` prepends by default, so creating the broad block first and
-  // exact rules afterwards yields exact rules first and the block last. Rebuild
-  // only when that canonical order differs; preserving matching but stale rows
-  // can otherwise leave the broad block ahead of every Gmail allow rule.
-  const requiredOrder = [...requiredPolicies].reverse()
-  const policyOrderMatches =
-    currentOrder.length === requiredOrder.length &&
-    currentOrder.every(
-      (policy, index) =>
-        policy.pattern === requiredOrder[index]?.pattern &&
-        policy.action === requiredOrder[index]?.action,
-    )
-  if (!policyOrderMatches) {
-    yield* Effect.forEach(
-      existingPolicies,
-      (existing) => executor.toolkits.removePolicy(toolkit.id, existing.id),
-      { discard: true, concurrency: 1 },
-    )
-    yield* Effect.forEach(
-      requiredPolicies,
-      (policy) => executor.toolkits.createPolicy(toolkit.id, policy),
-      { discard: true, concurrency: 1 },
-    )
+  if (existingToolkit) {
+    const [existingConnections, existingPolicies] = yield* Effect.all([
+      executor.toolkits.listConnections(toolkit.id),
+      executor.toolkits.listPolicies(toolkit.id),
+    ])
+    const currentConnectionPatterns = existingConnections
+      .map((connection) => connection.pattern)
+      .sort()
+    const expectedConnectionPatterns = [...connectionPatterns].sort()
+    const connectionsMatch =
+      currentConnectionPatterns.length === expectedConnectionPatterns.length &&
+      currentConnectionPatterns.every(
+        (pattern, index) => pattern === expectedConnectionPatterns[index],
+      )
+    const policiesMatch =
+      existingPolicies.length === requiredOrder.length &&
+      existingPolicies.every(
+        (policy, index) =>
+          policy.pattern === requiredOrder[index]?.pattern &&
+          policy.action === requiredOrder[index]?.action,
+      )
+    if (!connectionsMatch || !policiesMatch) {
+      return yield* Effect.fail(
+        new Error('Garden Mail toolkit authority is not immutable'),
+      )
+    }
+    return
   }
+
+  yield* Effect.forEach(
+    connectionPatterns,
+    (pattern) => executor.toolkits.createConnection(toolkit.id, { pattern }),
+    { discard: true, concurrency: 1 },
+  )
+  // Toolkit creation prepends each policy. Create in reverse so the canonical
+  // list returned by Executor resolves exact tools before broad connection blocks.
+  yield* Effect.forEach(
+    [...requiredOrder].reverse(),
+    (policy) => executor.toolkits.createPolicy(toolkit.id, policy),
+    { discard: true, concurrency: 1 },
+  )
 })
 
 /**
@@ -274,6 +281,7 @@ const buildGardenExecutionStack = (
         executor,
         session.resource.slug,
         (session as GardenMailSessionMeta).toolkitConnectionNames ?? [],
+        (session as GardenMailSessionMeta).toolkitWritableConnectionNames ?? [],
       )
     }
 
@@ -321,7 +329,15 @@ export class ExecutorMcpSession extends McpAgentSessionDOBase<
       'toolkitConnectionNames' in token &&
       Array.isArray(token.toolkitConnectionNames) &&
       token.toolkitConnectionNames.every((name) => typeof name === 'string')
-        ? token.toolkitConnectionNames
+        ? [...new Set(token.toolkitConnectionNames)].sort()
+        : undefined
+    const toolkitWritableConnectionNames =
+      'toolkitWritableConnectionNames' in token &&
+      Array.isArray(token.toolkitWritableConnectionNames) &&
+      token.toolkitWritableConnectionNames.every(
+        (name) => typeof name === 'string',
+      )
+        ? [...new Set(token.toolkitWritableConnectionNames)].sort()
         : undefined
     return Effect.succeed({
       organizationId: token.organizationId,
@@ -335,6 +351,9 @@ export class ExecutorMcpSession extends McpAgentSessionDOBase<
       ...(toolkitConnectionNames === undefined
         ? {}
         : { toolkitConnectionNames }),
+      ...(toolkitWritableConnectionNames === undefined
+        ? {}
+        : { toolkitWritableConnectionNames }),
     })
   }
 
