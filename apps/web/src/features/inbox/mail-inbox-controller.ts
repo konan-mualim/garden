@@ -939,6 +939,19 @@ export function useMailInboxController(input: {
             },
             attachments: composer.attachments,
             onDiscard: () => {
+              if (composer.draftId !== null && composer.revision !== null) {
+                discardMutation.mutate(
+                  {
+                    data: {
+                      workspaceId: input.workspaceId,
+                      draftId: composer.draftId,
+                      expectedRevision: composer.revision,
+                    },
+                  },
+                  { onSuccess: () => setComposer(null) },
+                )
+                return
+              }
               for (const attachment of composer.attachments) {
                 deleteAttachmentMutation.mutate({
                   data: {
