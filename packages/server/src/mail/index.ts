@@ -119,6 +119,7 @@ export type {
   AttachmentContentRef,
   ConversationActorState,
   ConversationDetail,
+  MailConversationFolder,
   ConversationPage,
   ConversationSummary,
   DraftSnapshot,

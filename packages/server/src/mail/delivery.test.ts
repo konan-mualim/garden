@@ -249,7 +249,6 @@ describe('MailDelivery (Postgres integration)', () => {
           messageCount: 1,
           unread: true,
           hasDraft: false,
-          needsReply: false,
         })
         const detail = yield* repository.getConversation({
           workspaceId,

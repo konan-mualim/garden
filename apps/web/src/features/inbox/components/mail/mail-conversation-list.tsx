@@ -12,6 +12,8 @@ export type MailConversationListProps = {
   renderConversation: (conversation: MailConversationSummaryView) => ReactNode
   error?: string
   filtered?: boolean
+  emptyTitle?: string
+  emptyDescription?: string
   refreshing?: boolean
   loadingMore?: boolean
   hasMore?: boolean
@@ -26,6 +28,8 @@ export function MailConversationList({
   renderConversation,
   error,
   filtered = false,
+  emptyTitle,
+  emptyDescription,
   refreshing = false,
   loadingMore = false,
   hasMore = false,
@@ -44,11 +48,15 @@ export function MailConversationList({
   if (conversations.length === 0) {
     return (
       <MailEmptyState
-        title={filtered ? 'No matching conversations' : 'No mail here'}
+        title={
+          emptyTitle ??
+          (filtered ? 'No matching conversations' : 'No mail here')
+        }
         description={
-          filtered
+          emptyDescription ??
+          (filtered
             ? 'Clear or change the current search and filters.'
-            : 'Messages will appear here when they arrive.'
+            : 'Messages will appear here when they arrive.')
         }
       />
     )

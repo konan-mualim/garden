@@ -87,6 +87,11 @@ export interface MailConversationCursor extends Schema.Schema.Type<
   typeof MailConversationCursor
 > {}
 
+export const MailConversationFolder = Schema.Literals(['inbox', 'archive'])
+export type MailConversationFolder = Schema.Schema.Type<
+  typeof MailConversationFolder
+>
+
 export const ListConversationPageInput = Schema.Struct({
   workspaceId: WorkspaceId,
   actor: MailActor,
@@ -94,6 +99,7 @@ export const ListConversationPageInput = Schema.Struct({
   cursor: Schema.NullOr(MailConversationCursor),
   query: Schema.String,
   unreadOnly: Schema.Boolean,
+  folder: MailConversationFolder,
   limit: PositiveInt,
 })
 export interface ListConversationPageInput extends Schema.Schema.Type<
@@ -204,7 +210,6 @@ export const ConversationSummary = Schema.Struct({
   messageCount: NonNegativeInt,
   unread: Schema.Boolean,
   hasDraft: Schema.Boolean,
-  needsReply: Schema.Boolean,
   state: Schema.NullOr(ConversationActorState),
 })
 export interface ConversationSummary extends Schema.Schema.Type<
@@ -214,6 +219,7 @@ export interface ConversationSummary extends Schema.Schema.Type<
 export const ConversationPage = Schema.Struct({
   items: Schema.Array(ConversationSummary),
   nextCursor: Schema.NullOr(MailConversationCursor),
+  unreadCount: Schema.NullOr(NonNegativeInt),
 })
 export interface ConversationPage extends Schema.Schema.Type<
   typeof ConversationPage

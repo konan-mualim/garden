@@ -63,6 +63,7 @@ import {
   MailSplitView,
   type MailConversationSummaryView,
   type MailConversationView,
+  type MailFolder,
   type MailScope,
 } from './mail'
 import {
@@ -91,6 +92,7 @@ function InboxListHeader({
   unreadCount,
   compact,
   scope,
+  folder,
   search,
   searchExpanded,
   onSearchChange,
@@ -110,6 +112,7 @@ function InboxListHeader({
   unreadCount: number
   compact: boolean
   scope: MailScope
+  folder: MailFolder
   search: string
   searchExpanded: boolean
   onSearchChange: (value: string) => void
@@ -141,7 +144,9 @@ function InboxListHeader({
               <PanelLeftClose />
             </Button>
           ) : (
-            <h1 className="text-base font-medium text-foreground">Inbox</h1>
+            <h1 className="text-base font-medium text-foreground">
+              {folder === 'archive' ? 'Archive' : 'Inbox'}
+            </h1>
           )}
           {!compact && unreadCount > 0 && (
             <span className="text-xs text-muted-foreground tabular-nums">
@@ -397,6 +402,7 @@ function MailDetailSurface({
   controller,
   workspaceId,
   conversationId,
+  folder,
   compact,
   onClose,
   agentPanel,
@@ -405,6 +411,7 @@ function MailDetailSurface({
   controller: ActiveMailInboxController
   workspaceId: string
   conversationId: string
+  folder: MailFolder
   compact: boolean
   onClose: () => void
   agentPanel: { agentId: string; open: boolean } | null
@@ -492,8 +499,10 @@ function MailDetailSurface({
       }
       onToggleStar={() => controller.actions.toggleStar(conversation.id)}
       onToggleRead={() => controller.actions.toggleRead(conversation.id)}
+      archiveAction={folder === 'archive' ? 'restore' : 'archive'}
       onArchive={() => {
-        controller.actions.archive(conversation.id)
+        if (folder === 'archive') controller.actions.unarchive(conversation.id)
+        else controller.actions.archive(conversation.id)
         onClose()
       }}
       onViewSource={() => controller.actions.viewSource(conversation.id)}
@@ -580,6 +589,9 @@ export function InboxPage({
   const [search, setSearch] = useState('')
   const [unreadsOnly, setUnreadsOnly] = useState(false)
   const [scope, setScope] = useState<MailScope>('all')
+  const mailFolder: MailFolder =
+    searchParams.get('mailFolder') === 'archive' ? 'archive' : 'inbox'
+  const effectiveScope: MailScope = mailFolder === 'archive' ? 'mail' : scope
   const [searchExpanded, setSearchExpanded] = useState(false)
   const [listCollapsed, setListCollapsed] = useState(false)
   const mailAgentId = searchParams.get('mailAgent')
@@ -626,6 +638,7 @@ export function InboxPage({
     selectedConversationId: mailConversationId,
     search: deferredMailSearch,
     unreadOnly: unreadsOnly,
+    folder: mailFolder,
   })
   const mailController = suppliedMailController ?? defaultMailController
   const { data: rawItems = [] } = useQuery(inboxListOptions(wsId))
@@ -662,7 +675,7 @@ export function InboxPage({
   const filteredMailEntries = readyMailEntries
   const unreadCount =
     allItems.filter((item) => !item.read).length +
-    readyMailEntries.filter(({ conversation }) => conversation.unread).length
+    (mailController.status === 'active' ? mailController.unreadCount : 0)
 
   type UnifiedInboxRow =
     | { kind: 'notification'; item: InboxItem; sortTimestamp: string }
@@ -673,14 +686,14 @@ export function InboxPage({
       }
 
   const unifiedRows: UnifiedInboxRow[] = [
-    ...(scope === 'mail'
+    ...(effectiveScope === 'mail'
       ? []
       : notificationItems.map((item) => ({
           kind: 'notification' as const,
           item,
           sortTimestamp: item.created_at,
         }))),
-    ...(scope === 'notifications'
+    ...(effectiveScope === 'notifications'
       ? []
       : filteredMailEntries.map((entry) => ({
           kind: 'mail' as const,
@@ -697,7 +710,7 @@ export function InboxPage({
       ? mailSelectionKey(unifiedRows[0].conversation.id)
       : (unifiedRows[0]?.item.id ?? '')
   const waitingForAutomaticMailSelection =
-    scope !== 'notifications' &&
+    effectiveScope !== 'notifications' &&
     mailController.status === 'active' &&
     mailController.list.status === 'loading'
   const effectiveSelectedKey =
@@ -779,6 +792,15 @@ export function InboxPage({
 
   const handleScopeChange = (nextScope: MailScope) => {
     setScope(nextScope)
+    if (
+      mailFolder === 'archive' &&
+      nextScope !== 'mail' &&
+      typeof window !== 'undefined'
+    ) {
+      const url = new URL(window.location.href)
+      url.searchParams.delete('mailFolder')
+      replace(`${url.pathname}${url.search}`)
+    }
     if (nextScope === 'mail' && selectedNotification) setSelectedKey('')
     if (nextScope === 'notifications' && effectiveMailConversationId)
       setSelectedKey('')
@@ -811,8 +833,13 @@ export function InboxPage({
         onArchive={() => {
           if (conversation.id === effectiveMailConversationId)
             setSelectedKey('')
-          mailController.actions.archive(conversation.id)
+          if (mailFolder === 'archive') {
+            mailController.actions.unarchive(conversation.id)
+          } else {
+            mailController.actions.archive(conversation.id)
+          }
         }}
+        archiveAction={mailFolder === 'archive' ? 'restore' : 'archive'}
       />
     )
   }
@@ -833,7 +860,8 @@ export function InboxPage({
     <InboxListHeader
       unreadCount={unreadCount}
       compact={compact || detailOpen}
-      scope={scope}
+      scope={effectiveScope}
+      folder={mailFolder}
       search={search}
       searchExpanded={searchExpanded}
       onSearchChange={setSearch}
@@ -857,14 +885,14 @@ export function InboxPage({
   )
 
   let listBody: ReactNode
-  if (scope === 'mail' && mailController.status === 'unavailable') {
+  if (effectiveScope === 'mail' && mailController.status === 'unavailable') {
     listBody = (
       <MailEmptyState
         title="Mail isn't available yet"
         description="This workspace does not have a web-connected mailbox yet. Notifications still work in All and Notifications."
       />
     )
-  } else if (scope === 'mail' && mailController.status === 'active') {
+  } else if (effectiveScope === 'mail' && mailController.status === 'active') {
     const list = mailController.list
     listBody = (
       <MailConversationList
@@ -873,6 +901,16 @@ export function InboxPage({
         renderConversation={renderMailRow}
         error={list.status === 'error' ? list.message : undefined}
         filtered={Boolean(search || unreadsOnly)}
+        emptyTitle={
+          mailFolder === 'archive' && !search && !unreadsOnly
+            ? 'No archived mail'
+            : undefined
+        }
+        emptyDescription={
+          mailFolder === 'archive' && !search && !unreadsOnly
+            ? 'Conversations you archive will appear here.'
+            : undefined
+        }
         refreshing={list.status === 'ready' && list.refreshing}
         loadingMore={list.status === 'ready' && list.loadingMore}
         hasMore={list.status === 'ready' && list.hasMore}
@@ -881,7 +919,7 @@ export function InboxPage({
       />
     )
   } else if (
-    scope === 'all' &&
+    effectiveScope === 'all' &&
     mailController.status === 'active' &&
     mailController.list.status === 'loading'
   ) {
@@ -969,6 +1007,7 @@ export function InboxPage({
         controller={mailController}
         workspaceId={wsId}
         conversationId={effectiveMailConversationId}
+        folder={mailFolder}
         compact={compact}
         onClose={() => setSelectedKey('')}
         agentPanel={agentPanel}

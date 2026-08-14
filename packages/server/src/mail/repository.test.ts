@@ -265,7 +265,6 @@ describe('MailRepository (integration)', () => {
           messageCount: 1,
           unread: true,
           hasDraft: false,
-          needsReply: false,
         })
 
         const detailA = yield* repository.getConversation({
@@ -490,6 +489,7 @@ describe('MailRepository (integration)', () => {
           cursor: null,
           query: 'historical-needle',
           unreadOnly: false,
+          folder: 'inbox',
           limit: 10,
         })
         expect(olderMessageMatch.items).toHaveLength(1)
@@ -504,6 +504,7 @@ describe('MailRepository (integration)', () => {
           cursor: null,
           query: 'pagination RESULT',
           unreadOnly: false,
+          folder: 'inbox',
           limit: 2,
         })
         expect(first.items).toHaveLength(2)
@@ -515,6 +516,7 @@ describe('MailRepository (integration)', () => {
           cursor: first.nextCursor,
           query: 'pagination RESULT',
           unreadOnly: false,
+          folder: 'inbox',
           limit: 2,
         })
         expect(second.items).toHaveLength(1)
@@ -554,6 +556,7 @@ describe('MailRepository (integration)', () => {
           cursor: null,
           query: 'pagination result',
           unreadOnly: true,
+          folder: 'inbox',
           limit: 10,
         })
         expect(unread.items.map((item) => item.id)).not.toContain(newest.id)
@@ -600,7 +603,32 @@ describe('MailRepository (integration)', () => {
         readConversations.find(
           (conversation) => conversation.id === conversationId,
         ),
-      ).toMatchObject({ unread: false, needsReply: true })
+      ).toMatchObject({ unread: false })
+
+      const inboxPage = yield* repository.listConversationPage({
+        workspaceId,
+        actor: memberA,
+        mailboxId: null,
+        cursor: null,
+        query: '',
+        unreadOnly: false,
+        folder: 'inbox',
+        limit: 10,
+      })
+      expect(inboxPage.items.map((item) => item.id)).not.toContain(
+        conversationId,
+      )
+      const archivePage = yield* repository.listConversationPage({
+        workspaceId,
+        actor: memberA,
+        mailboxId: null,
+        cursor: null,
+        query: '',
+        unreadOnly: false,
+        folder: 'archive',
+        limit: 10,
+      })
+      expect(archivePage.items.map((item) => item.id)).toContain(conversationId)
 
       const assigned = yield* repository.assignConversation({
         workspaceId,

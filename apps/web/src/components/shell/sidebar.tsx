@@ -8,7 +8,7 @@ import {
 import { Result } from 'better-result'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { IconMessage2Plus } from '@tabler/icons-react'
-import { Bot, Plus, Search, X, Zap } from 'lucide-react'
+import { Archive, Bot, Plus, Search, X, Zap } from 'lucide-react'
 import { Icon as IconifyIcon } from '@iconify/react'
 import { BrandIcon } from '@garden/ui/components/common/brand-icon'
 import type { Agent, Skill } from '@garden/core/types'
@@ -161,7 +161,12 @@ function contextFromPanel(kind: WorkspacePanelKind | null): RailContext {
 }
 
 function railUsesContextRail(rail: RailContext): boolean {
-  return rail === 'chats' || rail === 'skills' || rail === 'agents'
+  return (
+    rail === 'chats' ||
+    rail === 'inbox' ||
+    rail === 'skills' ||
+    rail === 'agents'
+  )
 }
 
 function RailHomeIcon({ className }: { className?: string }) {
@@ -317,6 +322,20 @@ export function WorkspaceSidebar({ onCreateWorkspace }: WorkspaceSidebarProps) {
   )
   const unreadCount = inboxItems.filter((item) => !item.read).length
 
+  /** Switches Cloudflare-style mail folders through the Inbox URL state. */
+  const openInboxFolder = useCallback(
+    (folder: 'inbox' | 'archive') => {
+      const nextSearch = new URLSearchParams(searchParams)
+      if (folder === 'archive') nextSearch.set('mailFolder', 'archive')
+      else nextSearch.delete('mailFolder')
+      nextSearch.set('item', 'none')
+      const serializedSearch = nextSearch.toString()
+      replace(`${pathname}${serializedSearch ? `?${serializedSearch}` : ''}`)
+      openPanel({ kind: 'inbox', title: 'Inbox' })
+    },
+    [openPanel, pathname, replace, searchParams],
+  )
+
   useEffect(() => {
     if (pendingRail && activeRailId !== pendingRail.from) {
       setPendingRail(null)
@@ -342,7 +361,7 @@ export function WorkspaceSidebar({ onCreateWorkspace }: WorkspaceSidebarProps) {
       prefetchRailData(item)
       const nextUsesContextRail = railUsesContextRail(item.id)
       setPendingRail(
-        nextUsesContextRail ? null : { id: item.id, from: activeRailId },
+        item.id === activeRailId ? null : { id: item.id, from: activeRailId },
       )
       if (item.id === 'chats') {
         openContextRail()
@@ -556,11 +575,34 @@ export function WorkspaceSidebar({ onCreateWorkspace }: WorkspaceSidebarProps) {
             : 'hidden min-w-0 flex-1 md:flex'
         }
       >
-        <SidebarHeader className="p-3">
-          <SearchTrigger className="flex-1" />
+        <SidebarHeader
+          className={effectiveRailId === 'inbox' ? 'hidden' : 'p-3'}
+        >
+          {effectiveRailId === 'inbox' ? null : (
+            <SearchTrigger className="flex-1" />
+          )}
         </SidebarHeader>
 
         <SidebarContent>
+          {effectiveRailId === 'inbox' ? (
+            <ExplorerSection>
+              <SidebarMenu>
+                <ExplorerActionRow
+                  label="Inbox"
+                  icon={HomeInboxIcon}
+                  active={searchParams.get('mailFolder') !== 'archive'}
+                  onClick={() => openInboxFolder('inbox')}
+                />
+                <ExplorerActionRow
+                  label="Archive"
+                  icon={Archive}
+                  active={searchParams.get('mailFolder') === 'archive'}
+                  onClick={() => openInboxFolder('archive')}
+                />
+              </SidebarMenu>
+            </ExplorerSection>
+          ) : null}
+
           {effectiveRailId === 'chats' ? (
             <ExplorerSection>
               <SidebarMenu>

@@ -61,7 +61,6 @@ export type MailConversationSummaryView = {
   starred: boolean
   important?: boolean
   draft?: boolean
-  needsReply?: boolean
   labels?: MailLabelView[]
 }
 
@@ -100,3 +99,4 @@ export type MailFolderAction = {
 }
 
 export type MailScope = 'all' | 'mail' | 'notifications'
+export type MailFolder = 'inbox' | 'archive'

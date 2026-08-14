@@ -13,6 +13,7 @@ import { cn } from '@garden/ui/lib/utils'
 import {
   ArrowLeft,
   Archive,
+  ArchiveRestore,
   ChevronDown,
   Code2,
   Forward,
@@ -40,6 +41,7 @@ export type MailDetailToolbarProps = {
   onToggleStar: () => void
   onToggleRead: () => void
   onArchive?: () => void
+  archiveAction?: 'archive' | 'restore'
   onMove?: (folderId: string) => void
   onViewSource?: () => void
   onDelete?: () => void
@@ -85,6 +87,7 @@ export function MailDetailToolbar({
   onToggleStar,
   onToggleRead,
   onArchive,
+  archiveAction = 'archive',
   onMove,
   onViewSource,
   onDelete,
@@ -133,8 +136,11 @@ export function MailDetailToolbar({
         {unread ? <MailOpen /> : <Mail />}
       </ToolbarButton>
       {onArchive ? (
-        <ToolbarButton label="Archive" onClick={onArchive}>
-          <Archive />
+        <ToolbarButton
+          label={archiveAction === 'restore' ? 'Move to inbox' : 'Archive'}
+          onClick={onArchive}
+        >
+          {archiveAction === 'restore' ? <ArchiveRestore /> : <Archive />}
         </ToolbarButton>
       ) : null}
 

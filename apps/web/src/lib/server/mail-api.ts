@@ -258,6 +258,7 @@ export async function getMailInboxSnapshot(
     cursor: { activityAt: string; conversationId: string } | null
     query: string
     unreadOnly: boolean
+    folder: 'inbox' | 'archive'
     limit: number
   },
 ): Promise<MailInboxSnapshot> {
@@ -287,6 +288,7 @@ export async function getMailInboxSnapshot(
           cursor,
           query: input.query,
           unreadOnly: input.unreadOnly,
+          folder: input.folder,
           limit: yield* Schema.decodeUnknownEffect(PositiveInt)(input.limit),
         })
         return { mailboxes, page }

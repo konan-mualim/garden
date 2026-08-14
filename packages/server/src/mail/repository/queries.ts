@@ -18,7 +18,19 @@ import {
   mailRecipient,
   mailSyncAccount,
 } from '@garden/db/schema'
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm'
+import {
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  or,
+  sql,
+} from 'drizzle-orm'
 import { Effect } from 'effect'
 import { MailboxId } from '@garden/core/mail'
 import {
@@ -138,7 +150,7 @@ export const listMailboxes = Effect.fn('MailRepository.listMailboxes')(
 )
 
 type ConversationQueryInput = ListConversationsInput & {
-  readonly activeOnly: boolean
+  readonly folder: 'all' | ListConversationPageInput['folder']
   readonly cursor: ListConversationPageInput['cursor']
   readonly query: string
   readonly unreadOnly: boolean
@@ -198,9 +210,6 @@ const conversationRows = (
     .select({
       conversationId: mailDraft.conversationId,
       count: sql<number>`count(*)::int`.as('active_draft_count'),
-      latestUpdatedAt: sql<Date>`max(${mailDraft.updatedAt})`.as(
-        'latest_draft_updated_at',
-      ),
     })
     .from(mailDraft)
     .where(inArray(mailDraft.status, activeDraftStatuses))
@@ -260,10 +269,8 @@ const conversationRows = (
       latestSenderAddress: latestMessage.senderAddress,
       latestTextBody: latestMessage.textBody,
       latestHtmlBody: latestMessage.htmlBody,
-      latestAuthoredAt: latestMessage.authoredAt,
       messageCount: messageTotals.count,
       activeDraftCount: activeDrafts.count,
-      latestDraftUpdatedAt: activeDrafts.latestUpdatedAt,
     })
     .from(mailConversation)
     .innerJoin(
@@ -300,7 +307,11 @@ const conversationRows = (
         input.mailboxId === null
           ? undefined
           : eq(mailConversation.mailboxId, input.mailboxId),
-        input.activeOnly ? isNull(mailConversationState.archivedAt) : undefined,
+        input.folder === 'inbox'
+          ? isNull(mailConversationState.archivedAt)
+          : input.folder === 'archive'
+            ? isNotNull(mailConversationState.archivedAt)
+            : undefined,
         input.unreadOnly
           ? sql`${latestMessage.id} is not null and ${mailConversationState.lastReadMessageId} is distinct from ${latestMessage.id}`
           : undefined,
@@ -320,6 +331,73 @@ const conversationRows = (
     .$dynamic()
 
   return input.limit === null ? query : query.limit(input.limit)
+}
+
+/** Counts unread actor projections without materializing every conversation. */
+const unreadConversationCount = (
+  db: GardenDatabase,
+  input: ListConversationPageInput,
+) => {
+  const latestMessage = db
+    .selectDistinctOn([mailConversationMessage.conversationId], {
+      conversationId: mailConversationMessage.conversationId,
+      messageId: mailMessage.id,
+    })
+    .from(mailConversationMessage)
+    .innerJoin(
+      mailMessage,
+      and(
+        eq(mailMessage.id, mailConversationMessage.messageId),
+        eq(mailMessage.workspaceId, mailConversationMessage.workspaceId),
+      ),
+    )
+    .orderBy(
+      mailConversationMessage.conversationId,
+      desc(mailMessage.authoredAt),
+      desc(mailMessage.id),
+    )
+    .as('mail_unread_latest_message')
+  return db
+    .select({ count: count() })
+    .from(mailConversation)
+    .innerJoin(
+      mailMailboxAccess,
+      and(
+        eq(mailMailboxAccess.mailboxId, mailConversation.mailboxId),
+        eq(mailMailboxAccess.workspaceId, mailConversation.workspaceId),
+        mailboxActorPredicate(input.actor),
+      ),
+    )
+    .innerJoin(
+      mailMailbox,
+      and(
+        eq(mailMailbox.id, mailConversation.mailboxId),
+        eq(mailMailbox.status, 'active'),
+      ),
+    )
+    .leftJoin(
+      mailConversationState,
+      and(
+        eq(mailConversationState.conversationId, mailConversation.id),
+        stateActorPredicate(input.actor),
+      ),
+    )
+    .innerJoin(
+      latestMessage,
+      eq(latestMessage.conversationId, mailConversation.id),
+    )
+    .where(
+      and(
+        eq(mailConversation.workspaceId, input.workspaceId),
+        input.mailboxId === null
+          ? undefined
+          : eq(mailConversation.mailboxId, input.mailboxId),
+        input.folder === 'inbox'
+          ? isNull(mailConversationState.archivedAt)
+          : isNotNull(mailConversationState.archivedAt),
+        sql`${mailConversationState.lastReadMessageId} is distinct from ${latestMessage.messageId}`,
+      ),
+    )
 }
 
 type ConversationRow = Awaited<ReturnType<typeof conversationRows>>[number]
@@ -349,14 +427,6 @@ const decodeConversationRow = (row: ConversationRow, operation: string) =>
         row.latestMessageId !== null &&
         row.state?.lastReadMessageId !== row.latestMessageId,
       hasDraft: (row.activeDraftCount ?? 0) > 0,
-      needsReply:
-        row.latestAuthorType === 'external' &&
-        row.latestMessageId !== null &&
-        row.state?.lastReadMessageId === row.latestMessageId &&
-        (row.latestDraftUpdatedAt === null ||
-          row.latestDraftUpdatedAt === undefined ||
-          (row.latestAuthoredAt !== null &&
-            row.latestDraftUpdatedAt <= row.latestAuthoredAt)),
       state: conversationStateValue(row.state),
     },
     operation,
@@ -368,7 +438,7 @@ export const listConversations = Effect.fn('MailRepository.listConversations')(
     const rows = yield* databaseEffect('listConversations', () =>
       conversationRows(db, {
         ...input,
-        activeOnly: false,
+        folder: 'all',
         cursor: null,
         query: '',
         unreadOnly: false,
@@ -388,7 +458,7 @@ export const listConversationPage = Effect.fn(
   const rows = yield* databaseEffect('listConversationPage', () =>
     conversationRows(db, {
       ...input,
-      activeOnly: true,
+      folder: input.folder,
       limit: input.limit + 1,
     }),
   )
@@ -397,11 +467,18 @@ export const listConversationPage = Effect.fn(
   const items = yield* Effect.forEach(pageRows, (row) =>
     decodeConversationRow(row, 'listConversationPage.decodeSummary'),
   )
+  const unreadRows =
+    input.cursor === null
+      ? yield* databaseEffect('listConversationPage.unreadCount', () =>
+          unreadConversationCount(db, input),
+        )
+      : []
   const last = pageRows.at(-1)
   return yield* decodeRow(
     ConversationPage,
     {
       items,
+      unreadCount: input.cursor === null ? (unreadRows[0]?.count ?? 0) : null,
       nextCursor:
         hasNextPage && last !== undefined
           ? {
@@ -824,15 +901,6 @@ export const getConversation = Effect.fn('MailRepository.getConversation')(
             draft.status as (typeof activeDraftStatuses)[number],
           ),
         ),
-        needsReply:
-          messageRows.at(-1)?.message.authorType === 'external' &&
-          stateRows[0]?.lastReadMessageId === messages.at(-1)?.id &&
-          !draftRows.some(
-            (draft) =>
-              activeDraftStatuses.includes(
-                draft.status as (typeof activeDraftStatuses)[number],
-              ) && draft.updatedAt > messageRows.at(-1)!.message.authoredAt,
-          ),
         state: conversationStateValue(stateRows[0] ?? null),
       },
       'getConversation.summary.decode',

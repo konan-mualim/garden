@@ -5,6 +5,7 @@ import { Button } from '@garden/ui/components/ui/button'
 import { cn } from '@garden/ui/lib/utils'
 import {
   Archive,
+  ArchiveRestore,
   CircleAlert,
   Mail,
   MailOpen,
@@ -25,6 +26,7 @@ export type MailConversationRowProps = {
   onToggleImportant?: () => void
   onToggleRead: () => void
   onArchive: () => void
+  archiveAction?: 'archive' | 'restore'
   onDelete?: () => void
 }
 
@@ -43,6 +45,7 @@ export function MailConversationRow({
   onToggleImportant,
   onToggleRead,
   onArchive,
+  archiveAction = 'archive',
   onDelete,
 }: MailConversationRowProps) {
   const activate = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -197,11 +200,15 @@ export function MailConversationRow({
         <Button
           variant="ghost"
           size="icon-sm"
-          aria-label="Archive"
-          title="Archive"
+          aria-label={archiveAction === 'restore' ? 'Move to inbox' : 'Archive'}
+          title={archiveAction === 'restore' ? 'Move to inbox' : 'Archive'}
           onClick={action(onArchive)}
         >
-          <Archive className="size-3.5" />
+          {archiveAction === 'restore' ? (
+            <ArchiveRestore className="size-3.5" />
+          ) : (
+            <Archive className="size-3.5" />
+          )}
         </Button>
         {onDelete ? (
           <Button

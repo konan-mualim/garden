@@ -79,7 +79,6 @@ const conversation: ConversationDetail = {
     messageCount: 0,
     unread: false,
     hasDraft: true,
-    needsReply: false,
     state: null,
   },
   messages: [],

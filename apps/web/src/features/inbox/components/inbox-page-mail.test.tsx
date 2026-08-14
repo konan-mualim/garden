@@ -10,6 +10,7 @@ const replace = vi.hoisted(() => vi.fn())
 const toggleRead = vi.hoisted(() => vi.fn())
 const openComposer = vi.hoisted(() => vi.fn())
 const archiveMail = vi.hoisted(() => vi.fn())
+const unarchiveMail = vi.hoisted(() => vi.fn())
 
 const notification: InboxItem = {
   id: 'notification-1',
@@ -119,6 +120,7 @@ function activeMailController(
   return {
     status: 'active',
     canCompose: true,
+    unreadCount: 1,
     list: {
       status: 'ready',
       entries: [
@@ -138,6 +140,7 @@ function activeMailController(
       toggleStar: vi.fn(),
       toggleRead,
       archive: archiveMail,
+      unarchive: unarchiveMail,
       viewSource: vi.fn(),
       reply: vi.fn(),
       replyAll: vi.fn(),
@@ -180,6 +183,7 @@ describe('InboxPage mail composition', () => {
     toggleRead.mockReset()
     openComposer.mockReset()
     archiveMail.mockReset()
+    unarchiveMail.mockReset()
     window.history.replaceState({}, '', '/')
   })
 
@@ -300,6 +304,20 @@ describe('InboxPage mail composition', () => {
 
     expect(archiveMail).toHaveBeenCalledWith('conversation-1')
     expect(replace).toHaveBeenCalledWith(expect.stringContaining('item=none'))
+  })
+
+  it('restores archived mail to the inbox', () => {
+    window.history.replaceState({}, '', '/?mailFolder=archive')
+    render(<InboxPage mailController={activeMailController()} />)
+
+    const restore = screen
+      .getAllByRole('button', { name: 'Move to inbox' })
+      .at(0)
+    expect(restore).toBeDefined()
+    if (!restore) throw new Error('Expected archived mail restore action')
+    fireEvent.click(restore)
+
+    expect(unarchiveMail).toHaveBeenCalledWith('conversation-1')
   })
 
   it('keeps the inbox agent open after the selected email closes', () => {

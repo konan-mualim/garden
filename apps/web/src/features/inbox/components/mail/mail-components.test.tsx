@@ -24,7 +24,6 @@ const conversation: MailConversationView = {
   unread: true,
   starred: false,
   draft: true,
-  needsReply: true,
   mailboxId: 'mailbox-1',
   canSend: true,
   agentAssignments: [],

@@ -131,6 +131,7 @@ export function getRailContextForPanel(
 export function railUsesContextRail(rail: WorkspaceRailContext): boolean {
   return (
     rail === 'chats' ||
+    rail === 'inbox' ||
     rail === 'skills' ||
     rail === 'agents' ||
     rail === 'connections'

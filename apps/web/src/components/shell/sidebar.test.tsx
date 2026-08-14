@@ -209,6 +209,7 @@ vi.mock('./workspace-dock', () => ({
   railUsesContextRail: (rail: string) =>
     rail === 'home' ||
     rail === 'chats' ||
+    rail === 'inbox' ||
     rail === 'skills' ||
     rail === 'agents' ||
     rail === 'connections',
@@ -244,7 +245,9 @@ describe('WorkspaceSidebar', () => {
     const { rerender } = render(<WorkspaceSidebar />)
 
     expect(screen.getByRole('button', { name: /tasks/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /inbox/i })).toBeInTheDocument()
+    expect(
+      screen.getAllByRole('button', { name: /inbox/i })[0],
+    ).toBeInTheDocument()
     expect(screen.queryByText('Chat session explorer')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /chats/i }))
@@ -256,7 +259,7 @@ describe('WorkspaceSidebar', () => {
         entityId: 'session-new',
       })
     })
-    expect(screen.queryByText('Chat session explorer')).not.toBeInTheDocument()
+    expect(screen.getByText('Chat session explorer')).toBeInTheDocument()
 
     mockDockState.activePanel = {
       kind: 'chat',
@@ -270,7 +273,7 @@ describe('WorkspaceSidebar', () => {
     expect(screen.queryByText('No active work yet.')).not.toBeInTheDocument()
   })
 
-  it('hides the explorer immediately when switching to a no-explorer rail item', async () => {
+  it('opens Cloudflare-style mail folders in the Inbox context rail', async () => {
     mockDockState.activePanel = {
       kind: 'chat',
       title: 'New Chat',
@@ -283,10 +286,12 @@ describe('WorkspaceSidebar', () => {
       expect(screen.getByText('Chat session explorer')).toBeInTheDocument()
     })
 
-    await userEvent.click(screen.getByRole('button', { name: /inbox/i }))
-
+    const inboxRail = screen.getAllByRole('button', { name: /inbox/i }).at(0)
+    expect(inboxRail).toBeDefined()
+    if (!inboxRail) throw new Error('Expected Inbox rail action')
+    await userEvent.click(inboxRail)
+    expect(mockSetOpen).toHaveBeenCalledWith(true)
     expect(screen.queryByText('Chat session explorer')).not.toBeInTheDocument()
-    expect(mockSetOpen).toHaveBeenCalledWith(false)
 
     mockDockState.activePanel = {
       kind: 'inbox',
@@ -296,10 +301,14 @@ describe('WorkspaceSidebar', () => {
 
     rerender(<WorkspaceSidebar />)
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /tasks/i })).toBeInTheDocument()
-    })
     expect(screen.queryByText('Chat session explorer')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Archive' }))
+    expect(mockReplace).toHaveBeenCalledWith(
+      expect.stringContaining('mailFolder=archive'),
+    )
+    expect(mockReplace).toHaveBeenCalledWith(
+      expect.stringContaining('item=none'),
+    )
   })
 
   it('reopens a collapsed context rail without showing stale explorer content', async () => {
@@ -310,7 +319,7 @@ describe('WorkspaceSidebar', () => {
 
     await user.click(screen.getByRole('button', { name: /chats/i }))
 
-    expect(screen.queryByText('Chat session explorer')).not.toBeInTheDocument()
+    expect(screen.getByText('Chat session explorer')).toBeInTheDocument()
     expect(mockSetOpen).toHaveBeenCalledWith(true)
 
     mockDockState.activePanel = {

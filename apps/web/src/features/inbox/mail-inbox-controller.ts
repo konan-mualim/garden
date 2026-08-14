@@ -14,6 +14,7 @@ import type {
   ConversationDetail,
   ConversationSummary,
   DraftSnapshot,
+  MailConversationFolder,
   RepositoryMessage,
 } from '@garden/server/mail'
 import {
@@ -43,6 +44,7 @@ import type {
   MailFolderAction,
   MailMessageView,
 } from './components/mail/types'
+import { replyAllRecipientValues } from './mail-recipient-values'
 
 export type MailConversationListEntry = {
   conversation: MailConversationSummaryView
@@ -78,6 +80,7 @@ export type AgentMailComposerInput = {
   to?: string
   cc?: string
   bcc?: string
+  from?: string
   subject?: string
   body: string
 }
@@ -94,6 +97,7 @@ export type MailInboxActions = {
   toggleStar: (conversationId: string) => void
   toggleRead: (conversationId: string) => void
   archive: (conversationId: string) => void
+  unarchive: (conversationId: string) => void
   viewSource: (conversationId: string) => void
   reply: (conversationId: string, messageId?: string) => void
   replyAll: (conversationId: string, messageId?: string) => void
@@ -110,6 +114,7 @@ export type MailInboxActions = {
 export type ActiveMailInboxController = {
   status: 'active'
   canCompose: boolean
+  unreadCount: number
   list: MailListResult
   detail: MailDetailResult
   composer: MailComposerController | null
@@ -197,7 +202,6 @@ function summaryView(
     unread: summary.unread,
     starred: summary.state?.pinned ?? false,
     draft: summary.hasDraft,
-    needsReply: summary.needsReply,
   }
 }
 
@@ -269,7 +273,12 @@ function draftView(
       }))
   return {
     id: draft.id,
-    from: { address: mailbox?.primaryAddress ?? 'Unconfigured sender' },
+    from: {
+      address:
+        mailbox?.primaryAddress ??
+        mailbox?.externalAddress ??
+        'Unconfigured sender',
+    },
     to: recipients('to'),
     cc: recipients('cc'),
     sentAtLabel: timestampLabel(draft.updatedAt),
@@ -369,11 +378,17 @@ export function useMailInboxController(input: {
   selectedConversationId: string | null
   search: string
   unreadOnly: boolean
+  folder: MailConversationFolder
 }): MailInboxController {
   const queryClient = useQueryClient()
   const [composer, setComposer] = useState<ComposerState | null>(null)
   const inboxQuery = useInfiniteQuery(
-    mailInboxOptions(input.workspaceId, input.search, input.unreadOnly),
+    mailInboxOptions(
+      input.workspaceId,
+      input.search,
+      input.unreadOnly,
+      input.folder,
+    ),
   )
   const selectedConversationId =
     input.selectedConversationId ??
@@ -642,22 +657,21 @@ export function useMailInboxController(input: {
         : (detail?.messages.find(
             (message) => message.id === replyToMessageId,
           ) ?? detail?.messages.at(-1))
-    const ownAddresses = new Set<string>(
-      mailboxes
-        .map((candidate) => candidate.primaryAddress)
-        .filter((address) => address !== null),
-    )
     const replyAll = source
-      ? [
-          source.senderAddress,
-          ...source.recipients.map((recipient) => recipient.address),
-        ].filter((address) => !ownAddresses.has(address))
-      : []
+      ? replyAllRecipientValues(
+          source,
+          mailboxes.flatMap((candidate) =>
+            [candidate.primaryAddress, candidate.externalAddress].flatMap(
+              (address) => (address === null ? [] : [String(address)]),
+            ),
+          ),
+        )
+      : { to: '', cc: '' }
     const to =
       mode === 'forward'
         ? ''
         : mode === 'reply-all'
-          ? [...new Set(replyAll)].join(', ')
+          ? replyAll.to
           : (source?.senderAddress ?? '')
     const originalSubject = summary?.subject ?? ''
     const subject =
@@ -671,7 +685,7 @@ export function useMailInboxController(input: {
     return {
       values: {
         to,
-        cc: '',
+        cc: mode === 'reply-all' ? replyAll.cc : '',
         bcc: '',
         from: mailbox.id,
         subject,
@@ -780,11 +794,11 @@ export function useMailInboxController(input: {
       : {
           status: 'ready',
           entries: summaries
-            .filter(
-              (summary) =>
-                (summary.state?.archivedAt === null || !summary.state) &&
-                (!input.unreadOnly || summary.unread),
-            )
+            .filter((summary) => {
+              const archived = summary.state?.archivedAt != null
+              const inFolder = input.folder === 'archive' ? archived : !archived
+              return inFolder && (!input.unreadOnly || summary.unread)
+            })
             .map((summary) => ({
               conversation: summaryView(summary),
               sortTimestamp:
@@ -822,9 +836,26 @@ export function useMailInboxController(input: {
       data: { workspaceId: input.workspaceId, conversationId, action },
     })
 
+  /**
+   * Closes only after the current revision reaches canonical storage. Drafts
+   * may be incomplete; delivery performs the stricter recipient validation.
+   */
+  const closeComposer = () => {
+    if (!composer || draftMutation.isPending) return
+    draftMutation.mutate(
+      { data: composerDraftInput(input.workspaceId, composer) },
+      {
+        onSuccess: () => {
+          setComposer(null)
+        },
+      },
+    )
+  }
+
   return {
     status: 'active',
     canCompose: sendableMailboxes.length > 0,
+    unreadCount: inboxQuery.data?.pages[0]?.page.unreadCount ?? 0,
     list,
     detail,
     folders: [],
@@ -837,12 +868,16 @@ export function useMailInboxController(input: {
             values: composer.values,
             fromOptions: sendableMailboxes.map((mailbox) => ({
               value: mailbox.id,
-              label: mailbox.primaryAddress ?? mailbox.name,
+              label:
+                mailbox.primaryAddress ??
+                mailbox.externalAddress ??
+                mailbox.name,
             })),
             ccBccVisible: composer.ccBccVisible,
             savingDraft: draftMutation.isPending,
             sending: sendMutation.isPending,
             uploadingAttachment: uploadAttachmentMutation.isPending,
+            disabled: draftMutation.isPending || sendMutation.isPending,
             error: composer.error,
             agentAttribution: composer.agentAttribution,
             onChange: (values) =>
@@ -915,14 +950,14 @@ export function useMailInboxController(input: {
               }
               setComposer(null)
             },
-            onClose: () => setComposer(null),
+            onClose: closeComposer,
           },
         }
       : null,
     actions: {
       openComposer: () => beginCompose(null),
       openAgentDraft: beginEditDraft,
-      closeComposer: () => setComposer(null),
+      closeComposer,
       toggleStar: (conversationId) => {
         const summary = summaryFor(conversationId)
         mutateState(conversationId, summary?.state?.pinned ? 'unpin' : 'pin')
@@ -933,6 +968,7 @@ export function useMailInboxController(input: {
           summaryFor(conversationId)?.unread ? 'mark-read' : 'mark-unread',
         ),
       archive: (conversationId) => mutateState(conversationId, 'archive'),
+      unarchive: (conversationId) => mutateState(conversationId, 'unarchive'),
       viewSource: (conversationId) => {
         const messageId =
           conversationQuery.data?.conversation.id === conversationId

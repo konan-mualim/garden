@@ -47,6 +47,7 @@ const inboxInput = workspaceInput.extend({
   cursor: inboxCursorInput.nullable(),
   query: z.string().max(256),
   unreadOnly: z.boolean(),
+  folder: z.enum(['inbox', 'archive']),
   limit: z.number().int().min(1).max(100),
 })
 const conversationInput = workspaceInput.extend({ conversationId: z.uuid() })
@@ -67,7 +68,7 @@ const draftValuesInput = z.object({
   replyToMessageId: z.uuid().nullable(),
   draftId: z.uuid().nullable(),
   expectedRevision: z.number().int().nonnegative().nullable(),
-  to: z.array(z.email()).min(1),
+  to: z.array(z.email()),
   cc: z.array(z.email()),
   bcc: z.array(z.email()),
   subject: z.string(),
@@ -110,8 +111,12 @@ export const mailKeys = {
   all: (workspaceId: string) => ['garden-mail', workspaceId] as const,
   inbox: (workspaceId: string) =>
     [...mailKeys.all(workspaceId), 'inbox'] as const,
-  inboxPage: (workspaceId: string, query: string, unreadOnly: boolean) =>
-    [...mailKeys.inbox(workspaceId), { query, unreadOnly }] as const,
+  inboxPage: (
+    workspaceId: string,
+    query: string,
+    unreadOnly: boolean,
+    folder: 'inbox' | 'archive',
+  ) => [...mailKeys.inbox(workspaceId), { query, unreadOnly, folder }] as const,
   conversation: (workspaceId: string, conversationId: string) =>
     [...mailKeys.all(workspaceId), 'conversation', conversationId] as const,
   agentSession: (
@@ -356,10 +361,16 @@ export function mailInboxOptions(
   workspaceId: string,
   query = '',
   unreadOnly = false,
+  folder: 'inbox' | 'archive' = 'inbox',
 ) {
   const normalizedQuery = query.trim()
   return infiniteQueryOptions({
-    queryKey: mailKeys.inboxPage(workspaceId, normalizedQuery, unreadOnly),
+    queryKey: mailKeys.inboxPage(
+      workspaceId,
+      normalizedQuery,
+      unreadOnly,
+      folder,
+    ),
     queryFn: ({ pageParam }): Promise<MailInboxSnapshot> =>
       getInbox({
         data: {
@@ -367,6 +378,7 @@ export function mailInboxOptions(
           cursor: pageParam,
           query: normalizedQuery,
           unreadOnly,
+          folder,
           limit: 50,
         },
       }),
