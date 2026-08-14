@@ -467,8 +467,14 @@ export class RuntimeMcpController {
         }
         wrappedRawToolKeys.add(rawToolKey)
 
-        const baseNeedsApproval = rawTool.needsApproval
-        const baseExecute = rawTool.execute
+        // AI SDK tools may implement these callbacks as receiver-aware methods.
+        // Keep their original tool receiver; invoking a detached callback can
+        // fail only after an MCP turn reaches approval or execution.
+        const baseNeedsApproval =
+          typeof rawTool.needsApproval === 'function'
+            ? rawTool.needsApproval.bind(rawTool)
+            : rawTool.needsApproval
+        const baseExecute = rawTool.execute?.bind(rawTool)
         acc[toolKey] = {
           ...rawTool,
           ...(baseExecute
@@ -1357,7 +1363,9 @@ export class RuntimeMcpController {
       identityResult.value,
     )
     if (bindingsResult.isErr()) return bindingsResult
-    const addExecutorMcpServer = this.host.addExecutorMcpServer
+    // Registration belongs to the runtime host. Preserve its receiver because
+    // production hosts may use instance state even when test fakes use arrows.
+    const addExecutorMcpServer = this.host.addExecutorMcpServer?.bind(this.host)
     if (!addExecutorMcpServer) {
       return Result.err(
         new RuntimeMcpError({
